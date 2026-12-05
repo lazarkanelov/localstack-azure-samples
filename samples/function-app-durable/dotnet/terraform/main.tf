@@ -6,7 +6,8 @@ locals {
   function_app_name         = "${var.prefix}-functionapp-${var.suffix}"
   log_analytics_name        = "${var.prefix}-log-analytics-${var.suffix}"
   application_insights_name = "${var.prefix}-insights-${var.suffix}"
-  # The connection string the Functions host (AzureWebJobsStorage) and the bindings of the functions use
+  # The connection string the Functions host and the Durable Functions extension use (AzureWebJobsStorage): the task hub lives
+  # in the storage account it names
   storage_account_connection_string = "DefaultEndpointsProtocol=https;AccountName=${module.storage_account.name};AccountKey=${module.storage_account.primary_access_key};EndpointSuffix=core.windows.net;"
 }
 
@@ -37,8 +38,8 @@ module "application_insights" {
 }
 
 # Create the storage account and the diagnostic settings of the account and of its blob, queue and table services: the
-# functions use all three, where the Functions host also keeps its own data, and create their containers, queues and
-# tables themselves when they start
+# task hub of the Durable Functions extension lives in it, next to the data of the Functions host, and the extension
+# creates its queues, tables and containers itself when the host starts
 module "storage_account" {
   source                     = "./modules/storage_account"
   name                       = local.storage_account_name
@@ -91,18 +92,11 @@ module "function_app" {
   tags                                   = var.tags
 
   app_settings = {
-    FUNCTIONS_WORKER_RUNTIME          = var.runtime_name
-    SCM_DO_BUILD_DURING_DEPLOYMENT    = "false"
-    AzureWebJobsStorage               = local.storage_account_connection_string
-    STORAGE_ACCOUNT_CONNECTION_STRING = local.storage_account_connection_string
-    INPUT_STORAGE_CONTAINER_NAME      = var.input_container_name
-    OUTPUT_STORAGE_CONTAINER_NAME     = var.output_container_name
-    INPUT_QUEUE_NAME                  = var.input_queue_name
-    OUTPUT_QUEUE_NAME                 = var.output_queue_name
-    TRIGGER_QUEUE_NAME                = var.trigger_queue_name
-    INPUT_TABLE_NAME                  = var.input_table_name
-    OUTPUT_TABLE_NAME                 = var.output_table_name
-    PLAYER_NAMES                      = var.player_names
-    TIMER_SCHEDULE                    = var.timer_schedule
+    FUNCTIONS_WORKER_RUNTIME = var.runtime_name
+    # The function app deploys the published output of the project, which the remote build must not build again
+    SCM_DO_BUILD_DURING_DEPLOYMENT = "false"
+    AzureWebJobsStorage            = local.storage_account_connection_string
+    TASK_HUB_NAME                  = var.task_hub_name
+    TIMER_SCHEDULE                 = var.timer_schedule
   }
 }

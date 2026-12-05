@@ -136,31 +136,12 @@ param publicNetworkAccess string = 'Enabled'
 @description('Optional Git Repo URL')
 param repoUrl string = ' '
 
-@description('Specifies the name of the input container.')
-param inputContainerName string = 'input'
+@description('Specifies the name of the Durable Functions task hub, which the extension keeps in the storage account of the function app: it names its queues, tables and containers. It starts with a letter and has 3 to 45 letters and digits.')
+@minLength(3)
+@maxLength(45)
+param taskHubName string = 'DurableSampleHub'
 
-@description('Specifies the name of the output container.')
-param outputContainerName string = 'output'
-
-@description('Specifies the name of the input queue.')
-param inputQueueName string = 'input'
-
-@description('Specifies the name of the output queue.')
-param outputQueueName string = 'output'
-
-@description('Specifies the name of the trigger queue.')
-param triggerQueueName string = 'trigger'
-
-@description('Specifies the name of the input table.')
-param inputTableName string = 'scoreboards'
-
-@description('Specifies the name of the output table.')
-param outputTableName string = 'winners'
-
-@description('Specifies the comma-separated list of player names.')
-param playerNames string = 'Alice,Anastasia,Paolo,Leo,Mia'
-
-@description('Specifies the timer schedule for the timer triggered function.')
+@description('Specifies the timer schedule for the timer triggered function that starts an orchestration.')
 param timerSchedule string = '0 */1 * * * *'
 
 @description('Specifies the tags to be applied to the resources.')
@@ -213,9 +194,9 @@ module applicationInsights 'modules/application-insights.bicep' = {
   }
 }
 
-// The functions use the blobs, the queues and the tables of the storage account, where the Functions host also keeps
-// its own data (AzureWebJobsStorage), so the three services have diagnostic settings. The functions create their
-// containers, queues and tables themselves when they start.
+// The task hub of the Durable Functions extension lives in the storage account, where the Functions host also keeps its
+// own data (AzureWebJobsStorage): the extension creates its queues, tables and containers itself when the host starts,
+// so the three services have diagnostic settings.
 module storageAccount 'modules/storage-account.bicep' = {
   name: 'storageAccount'
   params: {
@@ -265,18 +246,12 @@ module functionApp 'modules/function-app.bicep' = {
     publicNetworkAccess: publicNetworkAccess
     hostingPlanName: appServicePlan.outputs.name
     storageAccountName: storageAccount.outputs.name
-    // The bindings of the functions connect to the storage account with the connection string of this setting
-    storageConnectionStringSettingName: 'STORAGE_ACCOUNT_CONNECTION_STRING'
+    // The Durable Functions extension keeps its task hub in the storage account that the AzureWebJobsStorage setting,
+    // which the module sets, names
     appSettings: {
+      // The function app deploys the published output of the project, which the remote build must not build again
       SCM_DO_BUILD_DURING_DEPLOYMENT: 'false'
-      INPUT_STORAGE_CONTAINER_NAME: inputContainerName
-      OUTPUT_STORAGE_CONTAINER_NAME: outputContainerName
-      INPUT_QUEUE_NAME: inputQueueName
-      OUTPUT_QUEUE_NAME: outputQueueName
-      TRIGGER_QUEUE_NAME: triggerQueueName
-      INPUT_TABLE_NAME: inputTableName
-      OUTPUT_TABLE_NAME: outputTableName
-      PLAYER_NAMES: playerNames
+      TASK_HUB_NAME: taskHubName
       TIMER_SCHEDULE: timerSchedule
       APPLICATIONINSIGHTS_CONNECTION_STRING: applicationInsights.outputs.connectionString
     }

@@ -1,128 +1,147 @@
-# Azure Functions Sample with LocalStack for Azure
+# Durable Functions Sample with LocalStack for Azure
 
-This sample demonstrates a comprehensive gaming scoreboard system built with [Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview) running against [LocalStack for Azure](https://docs.localstack.cloud/azure/). The application showcases how Azure Functions can seamlessly interact with Azure Storage services (Queues, Blobs, and Tables) when both the Azure Function App and storage services are running in emulated fashion locally on your machine using LocalStack for Azure.
+This sample demonstrates [Durable Functions](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-overview), the extension of [Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview) that runs stateful workflows, called orchestrations, in code, as a .NET function app that runs against [LocalStack for Azure](https://docs.localstack.cloud/azure/). The app starts orchestrations through an HTTP starter, chains activities, fans out and fans in, sleeps on durable timers, waits for external events, and answers the instance status and management HTTP API of the extension, while the task hub that holds the state of every orchestration lives in the storage account of the function app, in the emulator.
 
 ## Overview
 
-The sample implements a complete gaming workflow that:
+The sample implements the main patterns of Durable Functions:
 
-- **Manages game sessions** with player scoring and winner determination
-- **Processes game events** through multiple Azure Storage services
-- **Demonstrates hybrid storage architecture** using both Azure Storage services and in-memory data structures
-- **Runs entirely locally** using LocalStack for Azure emulation
-- **Showcases real-world Azure Functions patterns** with triggers, bindings, and best practices
+- **Starts orchestrations over HTTP**: the `start` function is the HTTP starter. It answers `202 Accepted` with the check-status response, the links of the instance status and management HTTP API of the extension.
+- **Chains activities** (`hello_sequence`): three activities run one after the other, and the orchestrator returns their results.
+- **Fans out and fans in** (`fan_out_fan_in`): activities run in parallel, and the orchestrator joins their results.
+- **Sleeps on a durable timer** (`timer_wait`): the instance stays `Running` until the timer fires, with no request from the client.
+- **Waits for an external event** (`approval_gate`): the instance waits for the `Approval` event, raced against a durable timer, and sets a custom status while it waits.
+- **Starts orchestrations by itself**: the `scheduled_start` timer function starts a `hello_sequence` orchestration when the host starts and then every minute, so that the function app is never idle.
+- **Is managed over HTTP**: the sample reads the status of the instances, queries them, terminates one and purges it through the management API.
+- **Keeps its task hub in the storage account of the function app**: see [Storage Contents](#storage-contents).
 
 ## Architecture
 
-The following diagram illustrates the architecture of the sample application, showing how Azure Functions interact with various Azure Storage services through LocalStack for Azure emulation:
+The following diagram shows the resources the sample deploys, and how a client, the Durable Functions extension and the task hub work together:
 
-![Architecture Diagram](./images/architecture.png)
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 50, "rankSpacing": 70}}}%%
+flowchart LR
+    client((Client))
 
-The system uses a **hybrid storage approach** combining:
+    subgraph plan["App Service plan (Linux, B1)"]
+        direction TB
+        subgraph functionapp["Function App (.NET)"]
+            direction TB
+            starter["start (HTTP)<br/>scheduled_start (timer)"]
+            orchestrators["Orchestrators<br/>hello_sequence · fan_out_fan_in<br/>timer_wait · approval_gate"]
+            activities["Activities<br/>say_hello · square_number"]
+            extension["Durable Functions extension<br/>/runtime/webhooks/durabletask"]
+        end
+    end
 
-- **Azure Blob Storage**: for game file processing and data exchange
-- **Azure Queue Storage**: for asynchronous event processing and workflow coordination  
-- **Azure Table Storage**: for persistent winner records
-- **In-memory Dictionary**: for fast access to active game data with thread-safe operations
+    subgraph storage["Storage account (task hub)"]
+        direction TB
+        queues["Queues<br/>control · work items"]
+        tables["Tables<br/>Instances · History"]
+        containers["Containers<br/>leases · app lease"]
+    end
 
-The functions run on a Linux App Service plan of the Basic (B1) tier, with Always On turned on so that the timer, queue and blob triggers keep running. The sample doesn't use the Linux Consumption plan, because .NET 9 is the last .NET version that it supports ([Supported languages in Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/supported-languages)). For monitoring, the sample adds:
+    insights["Application Insights<br/>workspace-based"]
+    workspace[("Log Analytics<br/>workspace")]
+    insights -->|"stores its telemetry in"| workspace
 
-- **Azure Application Insights**: Collects the invocations and the log records of the functions and of the Functions host, the exceptions the functions log, their `GameCreated` and `GameWinnerDetermined` custom events and their `games_completed` custom metric. See [Application Insights](#application-insights).
+    client -->|"1: POST /api/start/{orchestrator}"| starter
+    starter -->|"2: starts"| extension
+    extension -->|"3: 202 + status links"| client
+    client -->|"4: GET status · POST event<br/>POST terminate · DELETE purge"| extension
+    extension <-->|"state of every instance"| storage
+    extension -->|"schedules"| orchestrators
+    orchestrators -->|"call"| activities
+    functionapp -->|"requests · traces · errors"| insights
+    functionapp -. "diagnostic settings:<br/>resource logs · platform metrics" .-> workspace
+    storage -. "diagnostic settings:<br/>logs · metrics" .-> workspace
+    plan -. "platform metrics" .-> workspace
+
+    style plan fill:#ffffff,stroke:#999999,color:#333333
+    style functionapp fill:#ffffff,stroke:#999999,color:#333333
+    style storage fill:#ffffff,stroke:#999999,color:#333333
+```
+
+The life of an orchestration: the client posts to `/api/start/{orchestrator}` → the `start` function asks the Durable Functions extension to schedule the orchestrator → the extension writes the instance to the task hub in the storage account and answers `202` with the status, event, terminate, purge, restart, suspend and resume links → the client follows the links, which name the host the client called, the task hub, the connection and the `durabletask_extension` system key as the `code` query parameter → the extension runs the orchestrator, which calls activities, timers and external events, and records every step in the history table.
+
+The functions use the [.NET isolated worker model](https://learn.microsoft.com/en-us/azure/azure-functions/dotnet-isolated-process-guide) on .NET 10, with the [Durable Task SDK](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-dotnet-isolated-overview) (`Microsoft.Azure.Functions.Worker.Extensions.DurableTask`). They run on .NET 10, on a Linux App Service plan of the Basic (B1) tier with Always On turned on, so that the timer trigger and the polling of the task hub keep running. For monitoring, the sample adds:
+
+- **Azure Application Insights**: Collects the invocations and the log records of the functions and of the Functions host, and the exceptions the functions log. See [Application Insights](#application-insights).
 - **Azure Log Analytics Workspace**: Stores the telemetry of Application Insights, and the logs and metrics that the diagnostic settings of the function app, its App Service plan, the storage account and its blob, queue and table services, and the workspace itself send to it. See [Logs and metrics](#logs-and-metrics).
+
+The code is in the C# files of `src/sample` (`Starters.cs`, `Orchestrators.cs` and `Activities.cs`), and the [Durable Functions extension](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-bindings) comes from the extension bundle that `host.json` declares, not from a package you install by hand.
+
+> [!NOTE]
+> The Durable Functions support of LocalStack for Azure targets Python function apps: its tests run the Python reference app of the extension against the emulator, and entities, the Durable Task Scheduler, Netherite and MSSQL providers and the other languages are out of its scope. This .NET sample uses the same extension and the same Azure Storage task hub, but the emulator does not exercise a .NET app with it, so what it does there is unverified, not blocked.
 
 ## Azure Functions Triggers and Bindings
 
 ### Triggers Used
 
 | Trigger Type | Function | Description |
-|-------------|----------|-------------|
-| [HttpTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-http-webhook-trigger) | `GetPlayerScore` | GET endpoint to retrieve player scores: `/api/player/{gameId}/{name}/status` |
-| [HttpTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-http-webhook-trigger) | `CreateGameStatus` | POST/PUT endpoint for game status requests: `/api/game/session` |
-| [BlobTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-blob-trigger) | `ProcessGameFile` | Processes uploaded game files from input container |
-| [QueueTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-trigger) | `HandleGameEvent` | Processes game events from input queue |
-| [QueueTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-trigger) | `ProcessScoreboard` | Processes scoreboard data from trigger queue |
-| [TimerTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer) | `CreateGame` | Runs every minute to generate new game rounds |
+| ------------ | -------- | ----------- |
+| [HttpTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-http-webhook-trigger) | `start` | POST endpoint, the HTTP starter: `/api/start/{orchestrator}` |
+| [TimerTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer) | `scheduled_start` | Starts a `hello_sequence` orchestration when the host starts and then every minute |
+| [OrchestrationTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-bindings#orchestration-trigger) | `hello_sequence`, `fan_out_fan_in`, `timer_wait`, `approval_gate` | The orchestrator functions |
+| [ActivityTrigger](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-bindings#activity-trigger) | `say_hello`, `square_number` | The activity functions the orchestrators call |
 
 ### Bindings Used
 
 | Binding Type | Usage | Description |
-|-------------|-------|-------------|
-| [BlobOutput](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-blob-output) | `ProcessGameFile` | Outputs processed game status to output container |
-| [QueueOutput](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-output) | `HandleGameEvent` | Sends processed events to output queue |
-| [TableInput](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-table-input) | `ProcessScoreboard` | Reads scoreboard entities by game ID |
-| [TableOutput](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-table-output) | `ProcessScoreboard` | Writes winner records to winners table |
+| ------------ | ----- | ----------- |
+| [Durable client](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-bindings#orchestration-client) | `start`, `scheduled_start` | Starts orchestrations and builds the check-status response |
 
 ## Function Details
 
 This section describes individual functions used in the sample. For more information, see [Azure Functions Methods Documentation](./METHODS.md).
 
-### 1. GetPlayerScore
-- **Route**: `GET /api/player/{gameId}/{name}/status`
-- **Purpose**: Retrieves individual player scores for a specific game
-- **Input**: `gameId` and `name` parameters in the query string
-- **Response**: `PlayerScoreResponse` with player name, score, and timestamp
+### 1. start
+- **Route**: `POST /api/start/{orchestrator}`
+- **Input**: the name of the orchestrator in the path, an optional JSON body as the input of the orchestration and an optional `instanceId` query parameter
+- **Output**: `202 Accepted` with the check-status response: `id`, `statusQueryGetUri`, `sendEventPostUri`, `terminatePostUri`, `purgeHistoryDeleteUri`, `restartPostUri`, `suspendPostUri` and `resumePostUri`
 
-### 2. CreateGameStatus  
-- **Route**: `POST|PUT /api/game/session`
-- **Purpose**: Processes game status requests and returns comprehensive game information
-- **Input**: `GameStatusRequest` with game ID
-- **Response**: `GameStatusResponse` with winner, all players, and game details
+### 2. scheduled_start (Timer Function)
+- **Schedule**: the `TIMER_SCHEDULE` app setting, every minute by default, and once when the host starts
+- **Purpose**: starts a `hello_sequence` orchestration, which keeps the telemetry flowing with no client
 
-### 3. ProcessGameFile
-- **Trigger**: New blobs in the `input` container
-- **Purpose**: Processes uploaded game status files
-- **Workflow**: Receives blob from `input` container → Deserializes `GameStatusRequest` → Creates `GameStatusResponse` from in-memory data -> Outputs `GameStatusResponse` to `output` container
+### 3. hello_sequence
+- **Pattern**: function chaining
+- **Output**: `["Hello Tokyo!", "Hello Seattle!", "Hello London!"]`, from three calls of `say_hello`
 
+### 4. fan_out_fan_in
+- **Pattern**: fan-out/fan-in
+- **Input**: an integer `n`
+- **Output**: `{"results": [1, 4, 9, 16, 25], "total": 55}` for `n` equal to 5, from `n` parallel calls of `square_number`
 
-### 4. HandleGameEvent
-- **Trigger**: Messages in the `input` queue
-- **Purpose**: Processes game events asynchronously
-- **Workflow**: Reads messages from the `input` queue → Processes `GameStatusRequest` → Outputs `GameStatusResponse` to the `output` queue
+### 5. timer_wait
+- **Pattern**: durable timer
+- **Input**: the seconds to sleep
+- **Output**: `"timer-fired"`
 
-### 5. ProcessScoreboard
-- **Trigger**: Messages in trigger queue
-- **Purpose**: Determines game winners and records them permanently
-- **Workflow**: Reads entities from the `scoreboards` table → Finds highest score → Creates winner record in `winners` table
+### 6. approval_gate
+- **Pattern**: human interaction, external events and timeouts
+- **Input**: `{"timeout_seconds": 300}`
+- **Custom status**: `"waiting-for-approval"` while the orchestrator waits
+- **Output**: `{"outcome": "approved", "payload": <event data>}` when the `Approval` event arrives first, and `{"outcome": "timed-out"}` when the timer does
 
-### 6. CreateGame (Timer Function)
-- **Schedule**: Every minute (`0 */1 * * * *`) + runs on startup
-- **Purpose**: Generates new game rounds with random player data
-- **Workflow**: 
-  1. Creates `GameStatusRequest` with new game ID
-  2. Uploads game file to `input` container (triggers `ProcessGameFile` function)
-  3. Sends message to `input` queue (triggers `HandleGameEvent` function)
-  4. Sends trigger message to `trigger` queue (triggers `ProcessScoreboard` function)
-  5. Creates in-memory game data with random player scores
-  6. Increments game ID for next round
+## Orchestration Data Model
 
-## Game Data Model
-
-The sample uses the following classes to represent and manage game data throughout the workflow:
-
-- `PlayerScore`: Represents a player's name and score
-- `PlayerScoreRequest`: HTTP request for player operations  
-- `PlayerScoreResponse`: HTTP response with player information
-- `GameStatusRequest`: Request for game status operations
-- `GameStatusResponse`: Response with complete game status, winner, and all players
-- `ScoreboardEntity`: Azure Table entity for persistent scoreboard storage
+The orchestrations exchange JSON documents. A client reads the status document of an instance (`instanceId`, `name`, `runtimeStatus`, `input`, `customStatus`, `output`, `createdTime`, `lastUpdatedTime`, and with `showHistory=true` the `historyEvents`) at the `statusQueryGetUri` link, whose `runtimeStatus` is `Pending`, `Running`, `Suspended`, `Completed`, `Failed` or `Terminated`. See [Data Models](./METHODS.md#data-models).
 
 ### Configuration
 
-The sample uses the following configurable settings in `local.settings.json`:
+The sample uses the following settings, in `local.settings.json` and as app settings:
 
 ```json
 {
-  "STORAGE_ACCOUNT_CONNECTION_STRING": "Storage account connection string",
-  "INPUT_STORAGE_CONTAINER_NAME": "input", 
-  "OUTPUT_STORAGE_CONTAINER_NAME": "output",
-  "INPUT_QUEUE_NAME": "input",
-  "OUTPUT_QUEUE_NAME": "output", 
-  "TRIGGER_QUEUE_NAME": "trigger",
-  "INPUT_TABLE_NAME": "scoreboards",
-  "OUTPUT_TABLE_NAME": "winners",
-  "PLAYER_NAMES": "Anastasia,Paolo,Leo,Mia,Bob"
+  "AzureWebJobsStorage": "Storage account connection string",
+  "TASK_HUB_NAME": "DurableSampleHub",
+  "TIMER_SCHEDULE": "0 */1 * * * *"
 }
 ```
+
+`host.json` names the task hub with `"hubName": "%TASK_HUB_NAME%"`. Without a `hubName` the task hub is named after the function app. The storage account that `AzureWebJobsStorage` names holds the task hub.
 
 ## Prerequisites
 
@@ -132,17 +151,14 @@ The sample uses the following configurable settings in `local.settings.json`:
 - [Azure Functions Core Tools](https://learn.microsoft.com/en-us/azure/azure-functions/functions-run-local) let you develop and test your functions on your local computer.
 - [Bicep extension](https://marketplace.visualstudio.com/items?itemName=ms-azuretools.vscode-bicep), if you plan to install the sample via Bicep.
 - [Terraform](https://developer.hashicorp.com/terraform/downloads), if you plan to install the sample via Terraform.
-- [.NET SDK](https://dotnet.microsoft.com/en-us/download) is required to build and run the Azure Functions app written in C#.
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) builds and publishes the function app: the deployments publish it and upload the published output.
 - [Docker](https://docs.docker.com/get-docker/) necessary as container runtime for LocalStack.
 - [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli) necessary to work with LocalStack.
 - [lstk CLI](https://docs.localstack.cloud/aws/developer-tools/running-localstack/lstk/) is a high-performance command-line interface for LocalStack.
 - [jq](https://jqlang.org/) is a JSON processor for scripting.
-- [Azure Storage Explorer](https://learn.microsoft.com/en-us/azure/storage/storage-explorer/vs-azure-tools-storage-manage-with-storage-explorer) for viewing storage contents.
-
-> [!IMPORTANT]
-> **Macs with Apple silicon**: the function app runs natively on arm64, but the emulator builds each deployment with Microsoft's Oryx build image, which Microsoft publishes for amd64 only ([microsoft/Oryx#2133](https://github.com/microsoft/Oryx/issues/2133) asks for arm64).
-> Docker Desktop runs that build under amd64 emulation: in Docker Desktop's settings, under **General**, select the **Apple Virtualization framework** as the Virtual Machine Manager and turn on **Use Rosetta for x86_64/amd64 emulation on Apple Silicon**.
-> Under QEMU, which Docker Desktop uses otherwise (Rosetta off, or Docker VMM, which has no Rosetta), the build can crash, because Oryx is a .NET app and [.NET does not support QEMU](https://github.com/dotnet/core/blob/main/release-notes/8.0/supported-os.md).
+- [zip](https://infozip.sourceforge.net/) packages the published output of the function app.
+- [curl](https://curl.se/) calls the HTTP starter and the management API of the extension.
+- [Azure Storage Explorer](https://learn.microsoft.com/en-us/azure/storage/storage-explorer/vs-azure-tools-storage-manage-with-storage-explorer) for viewing the task hub in the storage account.
 
 ## Deployment
 
@@ -165,49 +181,48 @@ The sample uses the following configurable settings in `local.settings.json`:
     - [Bicep Deployment](./bicep/README.md)
     - [Terraform Deployment](./terraform/README.md)
 
-All deployment methods have been fully tested against Azure and the LocalStack for Azure local emulator.
+> [!NOTE]
+> The first time you run Azure Functions on LocalStack for Azure, the emulator downloads a ZIP archive of the selected version of the [Azure Functions Core Tools](https://github.com/Azure/azure-functions-core-tools/tags) to build the container image that hosts your functions. By default, version 4.15.1 is used (4.13.0 on an arm64 host). You can override this by setting the `LS_AZURE_FUNCTIONS_CORE_TOOLS_VERSION` environment variable on the emulator. The archive is large (over 500 MB), so the initial download may take several minutes. Subsequent runs will use the cached copy.
 
 > [!NOTE]
-> The first time you run Azure Functions on LocalStack for Azure, the emulator downloads a ZIP archive of the selected version of the [Azure Functions Core Tools](https://github.com/Azure/azure-functions-core-tools/tags) to build the container image that hosts your functions. By default, version 4.15.1 is used (4.13.0 on an arm64 host). You can override this by setting the `LS_AZURE_FUNCTIONS_CORE_TOOLS_VERSION` environment variable on the emulator. The archive is large (over 500 MB), so the initial download may take several minutes. Subsequent runs will use the cached copy.
+> The Durable Functions extension holds the task hub with a lease on the storage account: a function app that is deployed again on the same task hub and storage account can wait for minutes, up to the acquire interval of the extension, before it runs work. Give each function app its own task hub name or storage account, as the deployments of the sample do by deriving every name from `PREFIX` and `SUFFIX`.
 
 ## Test
 
-Use the [call-http-triggers.sh](./scripts/call-http-triggers.sh) script to quickly test the sample's HTTP-triggered Azure Functions and verify player status or game session details. The script below demonstrates three methods for calling HTTP-triggered functions:
+Use the [call-http-triggers.sh](./scripts/call-http-triggers.sh) script to run the demo of the sample: it starts orchestrations through the HTTP starter, follows the status links that the `202` response returns, and checks the output of each one:
 
-1. **Via the default hostname**: Call the function app via the default hostname `<function-app-name>.azurewebsites.azure.localhost.localstack.cloud:4566`.
-2. **Via localhost and host port mapped to the container's port**: Use `127.0.0.1` with the host port mapped to the container's port `80`.
-3. **Via container IP address**: Use the app container's IP address on port `80`. This technique is only available when accessing the function app from the Docker host machine.
+1. **An activity chain** (`hello_sequence`), started through the default hostname `<function-app-name>.azurewebsites.azure.localhost.localstack.cloud:4566`, through the IP address of the container of the function app, and through the host port mapped to the container's port: the check-status links of each name the address the request came to.
+2. **Fan-out/fan-in** (`fan_out_fan_in`): five parallel activities, joined into `{"results": [1, 4, 9, 16, 25], "total": 55}`, with the `TaskScheduled` and `TaskCompleted` events of the history.
+3. **A durable timer** (`timer_wait`): the instance is `Pending` or `Running` right after the start and completes five seconds later with `"timer-fired"`.
+4. **An external event** (`approval_gate`): the instance reaches `Running` with the custom status `waiting-for-approval`, the script posts the `Approval` event to the `sendEventPostUri` link, and the instance completes with `approved` and the payload of the event.
+5. **A timeout** (`approval_gate`): with a timeout of five seconds and no event, the timer wins and the instance completes with `timed-out`.
+6. **The management API**: the script queries the running instances, terminates a waiting instance through the `terminatePostUri` link (its status becomes `Terminated`, with the reason as output), and purges it through the `purgeHistoryDeleteUri` link, after which its status answers `404`.
 
-On Azure, where the function app runs in no container on your machine, the script calls the functions on its default host name over HTTPS instead, with the function app's default key, which their `Function` authorization level requires.
+You can start an orchestration yourself and follow its links:
+
+```bash
+curl -s -X POST "http://<function-app-name>.azurewebsites.azure.localhost.localstack.cloud:4566/api/start/hello_sequence" | jq .
+
+# Read the status of the instance: 202 while it runs, 200 once it is done
+curl -s "<statusQueryGetUri>" | jq .
+```
+
+On Azure, where the function app runs in no container on your machine, the script calls the functions on its default host name over HTTPS instead. The starter is anonymous, and the links carry the system key of the extension.
 
 ## Application Insights
 
 The function app sends its telemetry to `<prefix>-insights-<suffix>`, a workspace-based [Application Insights](https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview) resource that stores it in the `<prefix>-log-analytics-<suffix>` [Log Analytics workspace](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-analytics-workspace-overview). The `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting holds the connection string of the resource: the Azure CLI script passes `--app-insights <prefix>-insights-<suffix>` to `az functionapp create`, which sets it, and the Bicep and Terraform modules set it themselves. The app uses [OpenTelemetry with Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/opentelemetry-howto):
 
 - `host.json` sets `"telemetryMode": "OpenTelemetry"`, so that the Functions host exports its own telemetry through OpenTelemetry.
-- `Program.cs` adds the OpenTelemetry of the isolated worker (`Microsoft.Azure.Functions.Worker.OpenTelemetry`) with the Azure Monitor exporter (`Azure.Monitor.OpenTelemetry.Exporter`) and the meter of `GameTelemetry`, so that the worker sends the log records of the functions, the exceptions they log, the custom events and the custom metric.
-
-The functions send a `GameCreated` [custom event](https://learn.microsoft.com/en-us/azure/azure-monitor/app/opentelemetry-add-modify#send-custom-events) for each game the timer creates and a `GameWinnerDetermined` custom event for each winner a function determines, with the game, the winner and the source of the request (`http`, `blob`, `queue` or `table`) in `game.id`, `game.winner` and `game.source`, and count the completed games in the `games_completed` [custom metric](https://learn.microsoft.com/en-us/azure/azure-monitor/app/opentelemetry-add-modify#add-custom-metrics), by `source`. The exporter sends a log record whose message template carries the `microsoft.custom_event.name` attribute as a custom event named after its value, with the other attributes as its custom dimensions:
-
-```csharp
-logger.LogInformation(
-    "{microsoft.custom_event.name} {game.id} {game.winner} {game.source}",
-    "GameWinnerDetermined",
-    gameId,
-    winner,
-    source);
-GamesCompleted.Add(1, new KeyValuePair<string, object?>("source", source));
-```
+- `Program.cs` adds `UseFunctionsWorkerDefaults()` and the Azure Monitor exporter (`Azure.Monitor.OpenTelemetry.Exporter`) when the `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting exists, so that the .NET worker sends the log records and the exceptions of the functions itself.
 
 The workspace keeps the telemetry in these tables:
 
-| Table           | What the function app sends                                                                                                                                       |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AppRequests`   | The invocations of the functions, such as those of the `CreateGame` timer function, which runs when the host starts and then every minute                         |
-| `AppTraces`     | The log records of the functions and of the Functions host                                                                                                        |
-| `AppEvents`     | The `GameCreated` and `GameWinnerDetermined` custom events, with the game, the winner and the source of the request in `game.id`, `game.winner` and `game.source` |
-| `AppMetrics`    | The `games_completed` custom metric, with the source of the request in `source`                                                                                   |
-| `AppExceptions` | The exceptions the functions log with their stack trace                                                                                                           |
+| Table | What the function app sends |
+| ----- | --------------------------- |
+| `AppRequests` | The invocations of the functions: the `scheduled_start` timer function, which runs when the host starts and then every minute, the `start` function, and the orchestrator and activity functions that the extension runs |
+| `AppTraces` | The log records of the functions and of the Functions host, such as `The timer started orchestration <id> of [hello_sequence]` and `Greeting [Tokyo]` |
+| `AppExceptions` | The exceptions the functions log with their stack trace |
 
 The `az monitor log-analytics query` command of the `log-analytics` extension of the Azure CLI reads them, given the workspace id (`customerId`) of the workspace:
 
@@ -230,164 +245,59 @@ az monitor log-analytics query \
 
 ### Query the telemetry on the Logs page
 
-The functions log a trace at the end of each step, such as `[CreateScoreboardEntriesAsync] Created <count> scoreboard entries for game <id>.` and `[GetPlayerScore] Processed request successfully with gameId = <id>, name = <name>, score = <score>.`. An invalid request and an unknown game or player log a warning, and a failure, including one of the one-time initialization, logs the exception with its stack trace. The traces use message templates, so the values in braces also reach the `customDimensions` column. [`scripts/query-telemetry.sh`](./scripts/query-telemetry.sh) waits for the traces of the games the timer function creates.
+The functions log a trace when they start an orchestration (`Started orchestration <id> of <orchestrator>`, `The timer started orchestration <id> of [hello_sequence]`) and when an activity runs (`Greeting [Tokyo]`, `Squaring [3]`). [`scripts/query-telemetry.sh`](./scripts/query-telemetry.sh) waits for the traces of the orchestrations that the timer function starts.
 
 To query the telemetry yourself, open the `<prefix>-insights-<suffix>` Application Insights resource and select **Logs** under **Monitoring**:
 
 - On Azure, open the resource in the [Azure portal](https://portal.azure.com).
 - On the emulator, open the emulated Azure portal at `http://localhost:4566/_localstack/portal/` (see [Azure Portal Emulator](https://docs.localstack.cloud/azure/developer-tools/portal/)) and select **Sign in**: the sign-in is a mock and asks for no credentials. Then select **Resource groups**, `local-rg`, the `local-insights-test` resource and **Logs**.
 
-Type a query in the [Kusto Query Language](https://docs.localstack.cloud/azure/developer-tools/kusto-query-language/) (KQL) and select **Run**: the **Results** tab lists the records, and the **Chart** tab draws the chart of a query that ends with `render`. The Logs page of an Application Insights resource reads the classic Application Insights tables, which hold the same records as the tables of the Log Analytics workspace under other names:
+Type a query in the [Kusto Query Language](https://docs.localstack.cloud/azure/developer-tools/kusto-query-language/) (KQL) and select **Run**. The Logs page of an Application Insights resource reads the classic Application Insights tables, which hold the same records as the tables of the Log Analytics workspace under other names:
 
-| Application Insights | Log Analytics workspace | Records                                       |
-| -------------------- | ----------------------- | --------------------------------------------- |
-| `requests`           | `AppRequests`           | The invocations of the functions              |
-| `dependencies`       | `AppDependencies`       | The calls to other services                   |
-| `traces`             | `AppTraces`             | The records of the loggers                    |
-| `exceptions`         | `AppExceptions`         | The exceptions logged, with their stack trace |
-| `customEvents`       | `AppEvents`             | The custom events                             |
-| `customMetrics`      | `AppMetrics`            | The custom metrics                            |
+| Application Insights | Log Analytics workspace | Records |
+| -------------------- | ----------------------- | ------- |
+| `requests` | `AppRequests` | The invocations of the functions |
+| `traces` | `AppTraces` | The records of the loggers |
+| `exceptions` | `AppExceptions` | The exceptions logged, with their stack trace |
 
-Their columns are renamed too, for example `timestamp` (`TimeGenerated`), `name` (`Name`), `success` (`Success`), `duration` (`DurationMs`), `resultCode` (`ResultCode`), `operation_Id` (`OperationId`), `operation_Name` (`OperationName`), `cloud_RoleName` (`AppRoleName`), `severityLevel` (`SeverityLevel`), `message` (`Message`), `type` (`ExceptionType`), `valueSum` (`Sum`) and `customDimensions` (`Properties`). To run the queries below on the workspace, with its **Logs** page or `az monitor log-analytics query`, use the names in parentheses.
-
-The `customDimensions` column holds the custom properties of each record: the `GameCreated` events carry the game in `game.id`, the `GameWinnerDetermined` events add the winner and the source in `game.winner` and `game.source`, and the `games_completed` metric carries the source in `source`. Read a property with `tostring(customDimensions["<name>"])`, for example in the latest `GameWinnerDetermined` events:
+Their columns are renamed too, for example `timestamp` (`TimeGenerated`), `name` (`Name`), `success` (`Success`), `duration` (`DurationMs`), `resultCode` (`ResultCode`), `severityLevel` (`SeverityLevel`) and `message` (`Message`). To run the queries below on the workspace, with its **Logs** page or `az monitor log-analytics query`, use the names in parentheses. The invocations of the functions, per function:
 
 ```kusto
-customEvents
-| where timestamp > ago(1h) and name == "GameWinnerDetermined"
-| project timestamp, Winner = tostring(customDimensions["game.winner"])
-| order by timestamp desc
+requests
+| where timestamp > ago(1h)
+| summarize Invocations = count(), Failed = countif(success == false) by name
+| order by name asc
 ```
 
-These queries read the telemetry and draw charts of it:
+The orchestrations the timer started, from the traces:
 
-- **Requests and failures over time.** The requests and the failed requests (`success == false`) in 5-second buckets, to spot traffic spikes and error regressions:
-
-  ```kusto
-  requests
-  | where timestamp > ago(6h)
-  | summarize
-      TotalRequests = count(),
-      FailedRequests = countif(success == false)
-      by bin(timestamp, 5s)
-  | render timechart
-  ```
-
-- **Latency percentiles per function.** The 50th, 95th and 99th percentiles of the duration of each function, which show the slow requests that an average hides:
-
-  ```kusto
-  requests
-  | where timestamp > ago(24h)
-  | summarize
-      RequestCount = count(),
-      P50_ms = percentile(duration, 50),
-      P95_ms = percentile(duration, 95),
-      P99_ms = percentile(duration, 99)
-      by name
-  | where RequestCount > 1
-  | top 10 by P95_ms desc
-  | project name, P50_ms, P95_ms, P99_ms
-  | render columnchart
-  ```
-
-- **Status codes over time.** The `2xx`, `4xx` and `5xx` responses over time, to tell client errors from server faults:
-
-  ```kusto
-  requests
-  | where timestamp > ago(12h)
-  | extend StatusBucket = strcat(substring(resultCode, 0, 1), "xx")
-  | summarize Count = count() by bin(timestamp, 15m), StatusBucket
-  | render columnchart with (kind=stacked)
-  ```
-
-- **Top exceptions.** The exceptions by type and by the operation that raised them, to find the most frequent failures:
-
-  ```kusto
-  exceptions
-  | where timestamp > ago(24h)
-  | summarize ExceptionCount = count() by type, operation_Name
-  | top 10 by ExceptionCount desc
-  | render barchart
-  ```
-
-- **Traces by severity.** The records of the loggers by severity level (`0` Verbose, `1` Information, `2` Warning, `3` Error, `4` Critical), to catch a storm of warnings before requests start failing:
-
-  ```kusto
-  traces
-  | where timestamp > ago(6h)
-  | extend Severity = case(
-      severityLevel == 0, "Verbose",
-      severityLevel == 1, "Information",
-      severityLevel == 2, "Warning",
-      severityLevel == 3, "Error",
-      severityLevel == 4, "Critical",
-      "Unknown")
-  | summarize LogCount = count() by bin(timestamp, 5m), Severity
-  | render areachart with (kind=stacked)
-  ```
-
-- **The invocations of the timer function.** The invocations of `CreateGame`:
-
-  ```kusto
-  requests
-  | where name startswith "CreateGame"
-  | project timestamp, name, success, duration
-  ```
-
-- **Traces that start with a text.** The traces of the last 30 minutes whose message starts with a given text, here the confirmations of the games created:
-
-  ```kusto
-  let text = "[CreateScoreboardEntriesAsync] Created";
-  traces
-  | where timestamp > ago(30m) and message startswith text
-  | project timestamp, message
-  ```
-
-- **Requests by name.** The number of requests of each name:
-
-  ```kusto
-  requests
-  | summarize Count = count() by Name = name
-  | render scatterchart
-  ```
-
-- **Custom events per minute.** The custom events per minute, by name:
-
-  ```kusto
-  customEvents
-  | summarize Count = count() by bin(timestamp, 1m), Name = name
-  | render timechart
-  ```
-
-- **Custom metric.** The `games_completed` custom metric per minute, by source:
-
-  ```kusto
-  customMetrics
-  | where timestamp > ago(6h) and name == "games_completed"
-  | summarize Total = sum(valueSum) by bin(timestamp, 1m), Source = tostring(customDimensions["source"])
-  | render columnchart with (kind=stacked)
-  ```
+```kusto
+traces
+| where timestamp > ago(1h) and message startswith "The timer started orchestration"
+| project timestamp, message
+| order by timestamp desc
+```
 
 ## Logs and metrics
 
 Each resource that offers [diagnostic settings](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings) has one named `default` that sends its resource logs and its platform metrics to the same workspace:
 
-| Resource                       | Log categories                                 | Tables in the workspace                                                   | What the function app leaves there                                                                                                                                                                                            |
-| ------------------------------ | ---------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Function App                   | `FunctionAppLogs`                              | `FunctionAppLogs`                                                         | The records the Functions host writes when an invocation of a function starts and completes, whose category names the function (`Function.CreateGame`)                                                                        |
-| App Service plan               | None: metrics only                             | `AzureMetrics`                                                            | The CPU and memory use of its instances                                                                                                                                                                                       |
-| Storage account                | None: metrics only                             | `AzureMetrics`                                                            | The transactions of the account                                                                                                                                                                                               |
-| Blob, queue and table services | `StorageRead`, `StorageWrite`, `StorageDelete` | `StorageBlobLogs`, `StorageQueueLogs`, `StorageTableLogs`, `AzureMetrics` | Each request to the blobs, the queues and the tables: the timer writes the games and the functions and their bindings read them, all with the account key (`AccountKey`), and the Functions host keeps its own data there too |
-| Log Analytics workspace        | `Audit`                                        | `LAQueryLogs`, `AzureMetrics`                                             | The queries run on the workspace, such as the ones of the scripts below                                                                                                                                                       |
+| Resource | Log categories | Tables in the workspace | What the function app leaves there |
+| -------- | -------------- | ----------------------- | ---------------------------------- |
+| Function App | `FunctionAppLogs` | `FunctionAppLogs` | The records the Functions host writes when an invocation of a function starts and completes, whose category names the function (`Function.scheduled_start`, `Function.hello_sequence`) |
+| App Service plan | None: metrics only | `AzureMetrics` | The CPU and memory use of its instances |
+| Storage account | None: metrics only | `AzureMetrics` | The transactions of the account |
+| Blob, queue and table services | `StorageRead`, `StorageWrite`, `StorageDelete` | `StorageBlobLogs`, `StorageQueueLogs`, `StorageTableLogs`, `AzureMetrics` | Each request to the blobs, the queues and the tables: the Durable Functions extension polls the queues of the task hub and writes its instances and history, all with the account key (`AccountKey`), and the Functions host keeps its own data there too |
+| Log Analytics workspace | `Audit` | `LAQueryLogs`, `AzureMetrics` | The queries run on the workspace, such as the ones of the scripts below |
 
 The Application Insights resource has no diagnostic setting: its telemetry is already in the workspace it's based on, and a diagnostic setting of a workspace-based Application Insights resource [can't send to that workspace](https://learn.microsoft.com/en-us/azure/azure-monitor/app/export-telemetry#diagnostic-settings-based-export).
 
-The platform metrics of the function app land in the `AzureMetrics` table too. On Azure these are its memory, I/O and HTTP metrics, such as `MemoryWorkingSet`, but not the executions of its functions (`FunctionExecutionCount`), which only the metrics API serves (observed on Azure on 2026-11-16). A few queries to try:
+A few queries to try:
 
 ```kusto
 // The records of the invocations of the timer function
 FunctionAppLogs
-| where Category == "Function.CreateGame"
+| where Category == "Function.scheduled_start"
 | project TimeGenerated, EventName, Level, Message
 
 // The records of the invocations, counted per function
@@ -395,7 +305,7 @@ FunctionAppLogs
 | where Category startswith "Function."
 | summarize Records = count() by FunctionName
 
-// The requests to the queues, counted per operation and queue
+// The requests to the queues of the task hub, counted per operation and queue
 StorageQueueLogs
 | summarize Requests = count() by OperationName, ObjectKey
 
@@ -407,60 +317,48 @@ AzureMetrics
 
 The platform metrics need no diagnostic setting: the Azure Monitor metrics API serves them directly, for example with `az monitor metrics list --resource <function-app-id> --metrics FunctionExecutionCount --aggregation Total`.
 
-[`scripts/query-logs-and-metrics.sh`](./scripts/query-logs-and-metrics.sh) does all of this in one go: it lists the diagnostic settings of every resource, reads the invocation records, the requests to the blobs, the queues and the tables, the exported platform metrics and the audit records of the queries until their records arrive, and prints the executions of the function app and the transactions of the storage account from the metrics API. It exits with a non-zero code when a query still lacks its records after `RETRY_COUNT` attempts. On Azure an execution can be counted in the minute after the one in which it ran.
+[`scripts/query-logs-and-metrics.sh`](./scripts/query-logs-and-metrics.sh) does all of this in one go: it lists the diagnostic settings of every resource, reads the invocation records, the requests to the blobs, the queues and the tables, the exported platform metrics and the audit records of the queries until their records arrive, and prints the executions of the function app and the transactions of the storage account from the metrics API. It exits with a non-zero code when a query still lacks its records after `RETRY_COUNT` attempts.
 
 ### Delivery times
 
-On the emulator the records are queryable within seconds, and the platform metrics (`AzureMetrics`) once their one-minute window is over. On Azure the telemetry of Application Insights takes a few minutes, and the first records of a new diagnostic setting can take [up to 90 minutes](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings#expected-latency-after-creating-a-diagnostic-setting): run the queries again later, or raise `RETRY_COUNT` for the scripts. The exported platform metrics (`AzureMetrics`) are the exception: Azure exports them late and irregularly, so on Azure `query-logs-and-metrics.sh` reads them once, shows those that arrived and notes how many are still missing, without failing. On Azure the records of what the app did while it started can be missing for good when its diagnostic setting was created shortly before: the scripts read the latest records, which their own calls produced.
+On the emulator the records are queryable within seconds, and the platform metrics (`AzureMetrics`) once their one-minute window is over. On Azure the telemetry of Application Insights takes a few minutes, and the first records of a new diagnostic setting can take [up to 90 minutes](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings#expected-latency-after-creating-a-diagnostic-setting): run the queries again later, or raise `RETRY_COUNT` for the scripts. The exported platform metrics (`AzureMetrics`) are the exception: Azure exports them late and irregularly, so on Azure `query-logs-and-metrics.sh` reads them once, shows those that arrived and notes how many are still missing, without failing.
 
 ## Storage Contents
 
-You can use [Azure Storage Explorer](https://learn.microsoft.com/en-us/azure/storage/storage-explorer/vs-azure-tools-storage-manage-with-storage-explorer) to confirm that your Azure Function app creates the expected storage entities in the emulated storage account. To do this:
+The task hub of the Durable Functions extension is not in the function app: it lives in the storage account that `AzureWebJobsStorage` names, which the extension creates and reads through the storage service of the emulator. For the task hub `DurableSampleHub` it holds:
 
-- Expand **Emulator & Attached**.
-- Right-click **Storage Accounts**.
-- Select **Connect to Azure Storage...**.
-- In the dialog that appears, enter the name of the emulated storage account and specify the published ports, as shown in the following picture:
+| Kind | Name | What it holds |
+| ---- | ---- | ------------- |
+| Queues | `durablesamplehub-control-00` to `durablesamplehub-control-03` | The messages of the orchestrator instances, partitioned by instance id |
+| Queue | `durablesamplehub-workitems` | The work items of the activities |
+| Tables | `DurableSampleHubInstances` | The current state of every instance: status, input, output and custom status |
+| Tables | `DurableSampleHubHistory` | The history events of every instance, such as `ExecutionStarted`, `TaskScheduled`, `TimerCreated` and `ExecutionCompleted` |
+| Tables | `DurableSampleHubPartitions` | The ownership of the control queues |
+| Containers | `durablesamplehub-leases`, `durablesamplehub-applease`, `durablesamplehub-appleaseinfo` | The leases of the partitions and of the app |
 
-![Azure Storage Explorer](./images/azure-storage-explorer.png)
+You can read them with the [`validate.sh`](./scripts/validate.sh) script, which lists the containers, queues and tables of the storage account, or with [Azure Storage Explorer](https://learn.microsoft.com/en-us/azure/storage/storage-explorer/vs-azure-tools-storage-manage-with-storage-explorer): expand **Emulator & Attached**, right-click **Storage Accounts**, select **Connect to Azure Storage...** and enter the name of the emulated storage account and the published ports.
 
 > [!TIP]
 > When sending commands to an emulated storage account, make sure to use the primary key generated by the emulator itself. For convenience, if you're connecting to the storage account directly with Azure Storage Explorer, you can use the default Azurite password. For more details, see [Connect to Azurite with SDKs and tools](https://learn.microsoft.com/en-us/azure/storage/common/storage-connect-azurite).
 
-You can expand the storage account to view the **Blob Containers**, **Queues**, and **Tables** created and used by this sample, as illustrated below:
-
-![Storage Account](./images/storage-account.png)
-
-To verify that the sample is producing the expected data, follow these steps:
-
-- Open the `output` container to inspect processed game status responses:
-
-  ![Output Container](./images/output-container.png)
-
-- Open the `output` queue to review processed game events:
-
-  ![Output Queue](./images/output-queue.png)
-
-- Open the `scoreboards` table to examine player scores:
-
-  ![Scoreboards Table](./images/scoreboards-table.png)
-
-- Open the `winners` table to see the recorded winning players:
-
-  ![Winners Table](./images/winners-table.png)
+The `<hub>Instances` table is where an orchestration's status is read from: a purged instance (`DELETE` on `purgeHistoryDeleteUri`) leaves no row in it and none in the history table.
 
 ## References
 
-Explore the following resources to deepen your understanding of Azure Functions, LocalStack for Azure, and the related storage services featured in this sample:
+Explore the following resources to deepen your understanding of Durable Functions, Azure Functions, LocalStack for Azure, and the storage services that hold the task hub:
 
 ### Azure Documentation
 
 - [Azure Functions Documentation](https://docs.microsoft.com/en-us/azure/azure-functions/)
-- [Azure Functions .NET Isolated Worker](https://docs.microsoft.com/en-us/azure/azure-functions/dotnet-isolated-process-guide)
+- [.NET isolated worker guide](https://learn.microsoft.com/en-us/azure/azure-functions/dotnet-isolated-process-guide)
+- [Durable Functions for .NET isolated](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-dotnet-isolated-overview)
+- [Durable Functions overview](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-overview)
+- [Durable Functions application patterns](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-overview#application-patterns)
+- [Durable Functions HTTP API reference](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-http-api)
+- [Durable Functions task hubs](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-task-hubs)
+- [Durable Functions timers](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-timers)
+- [Durable Functions external events](https://learn.microsoft.com/en-us/azure/azure-functions/durable/durable-functions-external-events)
 - [Azure Functions Triggers and Bindings](https://docs.microsoft.com/en-us/azure/azure-functions/functions-triggers-bindings)
-- [Azure Blob Storage](https://docs.microsoft.com/en-us/azure/storage/blobs/)
-- [Azure Queue Storage](https://docs.microsoft.com/en-us/azure/storage/queues/)
-- [Azure Table Storage](https://docs.microsoft.com/en-us/azure/storage/tables/)
 - [Application Insights overview](https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview)
 - [Monitor executions in Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/functions-monitoring)
 - [Diagnostic settings in Azure Monitor](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings)

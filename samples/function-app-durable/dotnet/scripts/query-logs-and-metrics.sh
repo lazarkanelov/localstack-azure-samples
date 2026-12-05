@@ -3,13 +3,14 @@
 # Usage: query-logs-and-metrics.sh
 #
 # Reads back what the diagnostic settings of the sample sent to its Log Analytics workspace: the records the Functions
-# host writes for each invocation of the functions (FunctionAppLogs), first those of the CreateGame timer function,
-# which runs when the host starts and then every minute, the exported platform metrics of the function app and of its
-# App Service plan (AzureMetrics), the requests to the blobs, the queues and the tables of the storage account
-# (StorageBlobLogs, StorageQueueLogs, StorageTableLogs) and the transaction metrics of the storage account and of its
-# services, and the audit records of the queries run on the workspace (LAQueryLogs). It ends with the executions of the
-# function app and the transactions of the storage account read from the Azure Monitor metrics API. The timer keeps the
-# function app busy by itself, so the script calls nothing.
+# host writes for each invocation of the functions (FunctionAppLogs), first those of the scheduled_start timer
+# function, which starts an orchestration when the host starts and then every minute, the exported platform metrics of
+# the function app and of its App Service plan (AzureMetrics), the requests to the blobs, the queues and the tables of
+# the storage account, where the Durable Functions task hub lives (StorageBlobLogs, StorageQueueLogs,
+# StorageTableLogs) and the transaction metrics of the storage account and of its services, and the audit records of
+# the queries run on the workspace (LAQueryLogs). It ends with the executions of the function app and the transactions
+# of the storage account read from the Azure Monitor metrics API. The timer keeps the function app busy by itself, so
+# the script calls nothing.
 #
 # The records reach the workspace within seconds on the emulator, and the metrics once their one-minute window is
 # over. On Azure they take minutes, and the first records of a new diagnostic setting can take up to 90 minutes, so
@@ -22,7 +23,7 @@ PREFIX="${PREFIX:-local}"
 SUFFIX="${SUFFIX:-test}"
 RESOURCE_GROUP_NAME="${PREFIX}-rg"
 FUNCTION_APP_NAME="${PREFIX}-functionapp-${SUFFIX}"
-TIMER_FUNCTION_NAME="CreateGame"
+TIMER_FUNCTION_NAME="scheduled_start"
 STORAGE_ACCOUNT_NAME="${PREFIX}storage${SUFFIX}"
 LOG_ANALYTICS_NAME="${PREFIX}-log-analytics-${SUFFIX}"
 RETRY_COUNT="${RETRY_COUNT:-30}"

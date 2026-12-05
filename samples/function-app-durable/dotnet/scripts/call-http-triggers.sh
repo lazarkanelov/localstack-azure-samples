@@ -2,6 +2,20 @@
 
 # Usage: call-http-triggers.sh [function-app-name]
 #
+# Runs the demo of the Durable Functions sample against the deployed function app: it starts orchestrations through the
+# HTTP starter (POST /api/start/{orchestrator}), follows the status links that the 202 response returns, and drives
+# the instance status and management HTTP API of the Durable Functions extension:
+#
+#   1. an activity chain (hello_sequence), started through the function host name, the IP address of the container of
+#      the function app and the host port of the container, when the emulator runs the app in a container;
+#   2. fan-out/fan-in (fan_out_fan_in): five activities that run in parallel and are joined;
+#   3. a durable timer (timer_wait): the instance stays Running for five seconds and then completes by itself;
+#   4. an external event (approval_gate): the instance waits for the Approval event, which the script raises through
+#      the sendEventPostUri link, and completes with the payload of the event;
+#   5. a timeout (approval_gate): the same orchestrator, raced against a timer of five seconds, with no event raised;
+#   6. the management API: the query of the instances, the termination of a waiting instance through the
+#      terminatePostUri link and its purge through the purgeHistoryDeleteUri link.
+#
 # The function app to call is the one named by the first argument, else by FUNCTION_APP_NAME, else the only function app in the
 # subscription. Name it when several are deployed.
 
@@ -92,6 +106,193 @@ get_docker_container_app_port() {
 	echo "$container_port"
 }
 
+
+# The attempts and the seconds between them that the script gives the function host to answer the starter after a
+# deployment (RETRY_COUNT, SLEEP), and the instances to reach a status (POLL_COUNT, POLL_SLEEP)
+RETRY_COUNT="${RETRY_COUNT:-30}"
+SLEEP="${SLEEP:-10}"
+POLL_COUNT="${POLL_COUNT:-90}"
+POLL_SLEEP="${POLL_SLEEP:-2}"
+BODY_FILE=$(mktemp)
+trap 'rm -f "$BODY_FILE"' EXIT
+
+# Send an HTTP request; sets HTTP_STATUS and HTTP_BODY
+# $1: the method
+# $2: the URL
+# $3: the JSON body of a POST request (empty when not given)
+request() {
+	local method=$1
+	local url=$2
+	local data=${3-}
+	local args=(--max-time 60 -s -o "$BODY_FILE" -w "%{http_code}" -X "$method")
+
+	if [[ $method == "POST" ]]; then
+		args+=(-H "Content-Type: application/json" --data-binary "$data")
+	fi
+	HTTP_STATUS=$(curl "${args[@]}" "$url")
+	HTTP_BODY=$(cat "$BODY_FILE")
+}
+
+# Start an orchestration through the HTTP starter, retrying while the function host, which starts after a deployment,
+# does not answer 202 yet; sets STATUS_URI, SEND_EVENT_URI, TERMINATE_URI, PURGE_URI and INSTANCE_ID from the
+# check-status response
+# $1: the base URL of the function app
+# $2: the name of the orchestrator
+# $3: the JSON input of the orchestration (none when not given)
+start_orchestration() {
+	local base_url=$1
+	local orchestrator=$2
+	local input=${3-}
+	local attempt
+
+	echo "Starting orchestration [$orchestrator] with input [${input:-none}] via [$base_url/api/start/$orchestrator]..."
+	for attempt in $(seq 1 "$RETRY_COUNT"); do
+		request POST "$base_url/api/start/$orchestrator" "$input"
+		if [[ $HTTP_STATUS == 202 ]]; then
+			INSTANCE_ID=$(jq -r '.id' <<<"$HTTP_BODY")
+			STATUS_URI=$(jq -r '.statusQueryGetUri' <<<"$HTTP_BODY")
+			SEND_EVENT_URI=$(jq -r '.sendEventPostUri' <<<"$HTTP_BODY")
+			TERMINATE_URI=$(jq -r '.terminatePostUri' <<<"$HTTP_BODY")
+			PURGE_URI=$(jq -r '.purgeHistoryDeleteUri' <<<"$HTTP_BODY")
+			echo "Orchestration instance [$INSTANCE_ID] accepted (202). Check-status response:"
+			jq . <<<"$HTTP_BODY"
+			return 0
+		fi
+		if [ "$attempt" -lt "$RETRY_COUNT" ]; then
+			echo "Attempt $attempt of $RETRY_COUNT: the starter answered [$HTTP_STATUS]. Waiting [$SLEEP] seconds before retry..."
+			sleep "$SLEEP"
+		fi
+	done
+
+	echo "Error: the starter of [$orchestrator] did not answer 202 after $RETRY_COUNT attempts (last status [$HTTP_STATUS])"
+	exit 1
+}
+
+# Poll the status link of an instance until it reaches a runtime status (and, when given, a custom status); sets
+# HTTP_BODY to the status document. The status link answers 202 while the instance is running and 200 once it is done.
+# $1: the status link
+# $2: the runtime status to reach
+# $3: the custom status to reach (any when not given)
+wait_for_status() {
+	local status_uri=$1
+	local expected=$2
+	local expected_custom=${3-}
+	local attempt runtime_status custom_status
+
+	for attempt in $(seq 1 "$POLL_COUNT"); do
+		request GET "$status_uri"
+		runtime_status=$(jq -r '.runtimeStatus // empty' <<<"$HTTP_BODY" 2>/dev/null)
+		custom_status=$(jq -r '.customStatus // empty' <<<"$HTTP_BODY" 2>/dev/null)
+		if [[ $runtime_status == "$expected" && ( -z $expected_custom || $custom_status == "$expected_custom" ) ]]; then
+			echo "Instance reached runtime status [$runtime_status] after $attempt poll(s) (HTTP $HTTP_STATUS)"
+			return 0
+		fi
+		if [[ $runtime_status =~ ^(Completed|Failed|Terminated)$ ]]; then
+			echo "Error: the instance ended with runtime status [$runtime_status] instead of [$expected]"
+			jq . <<<"$HTTP_BODY"
+			exit 1
+		fi
+		sleep "$POLL_SLEEP"
+	done
+
+	echo "Error: the instance did not reach runtime status [$expected] after $POLL_COUNT polls (last [${runtime_status:-none}], HTTP $HTTP_STATUS)"
+	exit 1
+}
+
+# Check that the output of the instance in HTTP_BODY is the expected JSON value, and print the status document
+# $1: the expected output, as JSON
+check_output() {
+	local expected=$1
+
+	if [[ $(jq -c '.output' <<<"$HTTP_BODY") != "$(jq -c . <<<"$expected")" ]]; then
+		echo "Error: the output is [$(jq -c '.output' <<<"$HTTP_BODY")] instead of [$expected]"
+		exit 1
+	fi
+	jq '{instanceId, name, runtimeStatus, customStatus, input, output, createdTime, lastUpdatedTime}' <<<"$HTTP_BODY"
+}
+
+# Check an HTTP status
+# $1: the operation
+# $2: the expected status
+check_status() {
+	if [[ $HTTP_STATUS != "$2" ]]; then
+		echo "Error: $1 answered [$HTTP_STATUS] instead of [$2]: $HTTP_BODY"
+		exit 1
+	fi
+	echo "$1 answered [$HTTP_STATUS]"
+}
+
+# The orchestrations of the demo, run against one base URL of the function app
+# $1: the base URL of the function app
+run_demo() {
+	local base_url=$1
+	local webhook_query webhook_base
+
+	# 1. Function chaining: three activities, one after the other
+	echo -e "\n== 1. Activity chain (hello_sequence) =="
+	start_orchestration "$base_url" hello_sequence
+	wait_for_status "$STATUS_URI" Completed
+	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
+
+	# The management API of the extension: the status link names its base URL, its task hub and its connection
+	webhook_base="${STATUS_URI%%/instances/*}"
+	webhook_query="${STATUS_URI#*\?}"
+	echo "Durable Functions management API: [$webhook_base] (task hub and connection: [${webhook_query%%&code=*}])"
+
+	# 2. Fan-out/fan-in: five parallel activities, joined
+	echo -e "\n== 2. Fan-out/fan-in (fan_out_fan_in) =="
+	start_orchestration "$base_url" fan_out_fan_in 5
+	wait_for_status "$STATUS_URI" Completed
+	check_output '{"results":[1,4,9,16,25],"total":55}'
+	request GET "$STATUS_URI&showHistory=true"
+	echo "History events of the fan-out: $(jq -c '[.historyEvents[].EventType] | group_by(.) | map({(.[0]): length}) | add' <<<"$HTTP_BODY")"
+
+	# 3. Durable timer: Running until it fires, with no request from the client
+	echo -e "\n== 3. Durable timer (timer_wait) =="
+	start_orchestration "$base_url" timer_wait 5
+	request GET "$STATUS_URI"
+	echo "Status right after the start: [$(jq -r '.runtimeStatus' <<<"$HTTP_BODY")] (HTTP $HTTP_STATUS)"
+	wait_for_status "$STATUS_URI" Completed
+	check_output '"timer-fired"'
+
+	# 4. External event: the instance waits for the Approval event until the script raises it
+	echo -e "\n== 4. External event (approval_gate) =="
+	start_orchestration "$base_url" approval_gate '{"timeout_seconds": 300}'
+	wait_for_status "$STATUS_URI" Running waiting-for-approval
+	echo "Raising the Approval event through [${SEND_EVENT_URI//\{eventName\}/Approval}]..."
+	request POST "${SEND_EVENT_URI//\{eventName\}/Approval}" '{"approved": true, "by": "tester"}'
+	check_status "The event" 202
+	wait_for_status "$STATUS_URI" Completed
+	check_output '{"outcome":"approved","payload":{"approved":true,"by":"tester"}}'
+
+	# 5. Timeout: the timer wins the race when no event arrives
+	echo -e "\n== 5. Timeout of the external event (approval_gate) =="
+	start_orchestration "$base_url" approval_gate '{"timeout_seconds": 5}'
+	wait_for_status "$STATUS_URI" Completed
+	check_output '{"outcome":"timed-out"}'
+
+	# 6. Management API: query, terminate and purge
+	echo -e "\n== 6. Management API: query, terminate and purge =="
+	start_orchestration "$base_url" approval_gate '{"timeout_seconds": 300}'
+	wait_for_status "$STATUS_URI" Running waiting-for-approval
+	request GET "$webhook_base/instances?$webhook_query&runtimeStatus=Running&top=10"
+	check_status "The query of the running instances" 200
+	if ! jq -e --arg id "$INSTANCE_ID" 'any(.[]; .instanceId == $id)' <<<"$HTTP_BODY" >/dev/null; then
+		echo "Error: the running instance [$INSTANCE_ID] is not in the query result"
+		exit 1
+	fi
+	echo "Running instances: $(jq -c '[.[] | {instanceId, name, runtimeStatus}]' <<<"$HTTP_BODY")"
+	request POST "${TERMINATE_URI//\{text\}/stopped-by-the-demo}"
+	check_status "The termination" 202
+	wait_for_status "$STATUS_URI" Terminated
+	check_output '"stopped-by-the-demo"'
+	request DELETE "$PURGE_URI"
+	check_status "The purge" 200
+	echo "Purge result: $HTTP_BODY"
+	request GET "$STATUS_URI"
+	check_status "The status of the purged instance" 404
+}
+
 call_http_trigger_functions() {
 	# The function app to call: the one the caller named, else the only one in the sample's resource group or the
 	# subscription
@@ -147,68 +348,13 @@ call_http_trigger_functions() {
 		exit 1
 	fi
 
-	player_name='Leo'
-	game_session='1'
-
-	# Only the LocalStack emulator runs the function app in a Docker container on this machine. On Azure, call the
-	# functions on the default host name over HTTPS with the default function key, which their Function authorization
-	# level requires.
+	# Only the LocalStack emulator runs the function app in a Docker container on this machine and serves it over HTTP.
+	# On Azure, call the functions on the default host name over HTTPS: the starter and the status links need no key,
+	# since the starter is anonymous and the links carry the system key of the Durable Functions extension.
 	cloud_name=$(az cloud show --query name --output tsv | tr -d '\r')
 	if [[ $cloud_name != "LocalStack" ]]; then
-		# Azure reads the keys from the Functions host, which can answer with a timeout while it starts after a
-		# deployment: ask again until it returns the default key
-		local attempt function_key=""
-		for attempt in $(seq 1 "${RETRY_COUNT:-30}"); do
-			function_key=$(az functionapp keys list \
-				--name "$function_app_name" \
-				--resource-group "$resource_group_name" \
-				--query 'functionKeys.default' \
-				--output tsv 2>/dev/null | tr -d '\r')
-			[ -n "$function_key" ] && break
-			if [ "$attempt" -lt "${RETRY_COUNT:-30}" ]; then
-				echo "Attempt $attempt of ${RETRY_COUNT:-30}: no default function key yet for function app [$function_app_name]. Waiting [${SLEEP:-10}] seconds before retry..."
-				sleep "${SLEEP:-10}"
-			fi
-		done
-		if [ -z "$function_key" ]; then
-			echo "Error: No default function key found for function app [$function_app_name]"
-			exit 1
-		fi
-
-		# The games live in the memory of the function app, and its timer function creates the first one when the host
-		# starts, so wait until the game exists
-		echo "Waiting for game session [$game_session] to exist in the [$function_app_name] function app on [$cloud_name]..."
-		local status_code body
-		for attempt in $(seq 1 "${RETRY_COUNT:-30}"); do
-			status_code=$(curl --max-time 30 -s -o /dev/null -w "%{http_code}" -H "x-functions-key: $function_key" "https://$function_host_name/api/player/$game_session/$player_name/status")
-			if [[ $status_code == 200 ]]; then
-				echo "Game session [$game_session] exists in the [$function_app_name] function app"
-				break
-			fi
-			if [ "$attempt" -lt "${RETRY_COUNT:-30}" ]; then
-				echo "Attempt $attempt of ${RETRY_COUNT:-30}: the function app answered [$status_code]. Waiting [${SLEEP:-10}] seconds before retry..."
-				sleep "${SLEEP:-10}"
-			else
-				echo "Error: game session [$game_session] still doesn't exist in the [$function_app_name] function app after ${RETRY_COUNT:-30} attempts"
-				exit 1
-			fi
-		done
-
-		# Call the GET HTTP trigger function that returns a player status in a specified game session
-		echo "Calling HTTP trigger function to retrieve player [$player_name] status in game session [$game_session] via function hostname [$function_host_name]..."
-		if ! body=$(curl --max-time 30 -fsS -H "x-functions-key: $function_key" "https://$function_host_name/api/player/$game_session/$player_name/status"); then
-			echo "Error: the player status call failed"
-			exit 1
-		fi
-		jq . <<<"$body"
-
-		# Call the POST HTTP trigger function that returns the game session details
-		echo "Calling HTTP trigger function to retrieve game session [$game_session] details via function hostname [$function_host_name]..."
-		if ! body=$(curl --max-time 30 -fsS -X POST -H "Content-Type: application/json" -H "x-functions-key: $function_key" -d "{\"gameId\": $game_session}" "https://$function_host_name/api/game/session"); then
-			echo "Error: the game session call failed"
-			exit 1
-		fi
-		jq . <<<"$body"
+		echo -e "\nRunning the demo via function hostname [$function_host_name] on [$cloud_name]..."
+		run_demo "https://$function_host_name"
 		return 0
 	fi
 
@@ -247,7 +393,7 @@ call_http_trigger_functions() {
 	# Get the host port mapped to it
 	echo "Getting the host port mapped to port [$container_port] in container [$container_name]..."
 	host_port=$(get_docker_container_port_mapping "$container_name" "$container_port")
-	
+
 	if [ $? -eq 0 ] && [ -n "$host_port" ]; then
 		echo "Mapped host port [$host_port] retrieved successfully for container [$container_name]"
 	else
@@ -255,61 +401,20 @@ call_http_trigger_functions() {
 		exit 1
 	fi
 
-	# The games live in the memory of the function app, and its timer function creates the first one when the host
-	# starts. After a restart, such as the one a second deployment causes, the host waits for the lock lease of the
-	# previous instance to expire and starts the timer up to a minute later, so wait until the game exists.
-	echo "Waiting for game session [$game_session] to exist in the [$function_app_name] function app..."
-	local attempt status_code
-	for attempt in $(seq 1 "${RETRY_COUNT:-18}"); do
-		status_code=$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" "http://$function_host_name/api/player/$game_session/$player_name/status")
-		if [[ $status_code == 200 ]]; then
-			echo "Game session [$game_session] exists in the [$function_app_name] function app"
-			break
-		fi
-		if [ "$attempt" -lt "${RETRY_COUNT:-18}" ]; then
-			echo "Attempt $attempt of ${RETRY_COUNT:-18}: the function app answered [$status_code]. Waiting [${SLEEP:-10}] seconds before retry..."
-			sleep "${SLEEP:-10}"
-		else
-			echo "Error: game session [$game_session] still doesn't exist in the [$function_app_name] function app after ${RETRY_COUNT:-18} attempts"
-			exit 1
-		fi
-	done
+	# The whole demo runs via the function host name. The first orchestration is also started via the IP address of the
+	# container and via the host port: the check-status links of each name the address the request came to.
+	echo -e "\nRunning the demo via function hostname [$function_host_name]..."
+	run_demo "http://$function_host_name"
 
-	if [ -n "$function_host_name" ]; then
-		# Call the GET HTTP trigger function that returns a player status in a specified game session via the function hostname
-		echo "Calling HTTP trigger function to retrieve player [$player_name] status in game session [$game_session] via function hostname [$function_host_name]..."
-		curl --max-time 10 -s "http://$function_host_name/api/player/$game_session/$player_name/status" | jq
+	echo -e "\nStarting an orchestration via container IP address [$container_ip]..."
+	start_orchestration "http://$container_ip:$container_port" hello_sequence
+	wait_for_status "$STATUS_URI" Completed
+	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
 
-		# Call the POST HTTP trigger function that returns the game session details via the function hostname
-		echo "Calling HTTP trigger function to retrieve game session [$game_session] details via function hostname [$function_host_name]..."
-		curl --max-time 10 -s -X POST -H "Content-Type: application/json" -d "{\"gameId\": $game_session}" "http://$function_host_name/api/game/session" | jq
-	else
-		echo "Failed to retrieve function hostname"
-	fi
-	
-	if [ -n "$container_ip" ] && [ -n "$container_port" ]; then
-		# Call the GET HTTP trigger function that returns a player status in a specified game session via the container IP address
-		echo "Calling HTTP trigger function to retrieve player [$player_name] status in game session [$game_session] via container IP address [$container_ip]..."
-		curl --max-time 10 -s "http://$container_ip:$container_port/api/player/$game_session/$player_name/status" | jq
-
-		# Call the POST HTTP trigger function that returns the game session details via the container IP address
-		echo "Calling HTTP trigger function to retrieve game session [$game_session] details via container IP address [$container_ip]..."
-		curl --max-time 10 -s -X POST -H "Content-Type: application/json" -d "{\"gameId\": $game_session}" "http://$container_ip:$container_port/api/game/session" | jq
-	else
-		echo "Failed to retrieve container IP address"
-	fi
-
-	if [ -n "$host_port" ]; then
-		# Call the GET HTTP trigger function that returns a player status in a specified game session via the host port
-		echo "Calling HTTP trigger function to retrieve player [$player_name] status in game session [$game_session] via host port [$host_port]..."
-		curl --max-time 10 -s "http://localhost:$host_port/api/player/$game_session/$player_name/status" | jq
-
-		# Call the POST HTTP trigger function that returns the game session details via the host port
-		echo "Calling HTTP trigger function to retrieve game session [$game_session] details via host port [$host_port]..."
-		curl --max-time 10 -s -X POST -H "Content-Type: application/json" -d "{\"gameId\": $game_session}" "http://localhost:$host_port/api/game/session" | jq
-	else
-		echo "Failed to retrieve host port"
-	fi
+	echo -e "\nStarting an orchestration via host port [$host_port]..."
+	start_orchestration "http://localhost:$host_port" hello_sequence
+	wait_for_status "$STATUS_URI" Completed
+	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
 }
 
 call_http_trigger_functions "${1:-${FUNCTION_APP_NAME:-}}"

@@ -4,10 +4,10 @@
 #
 # Reads back what the Functions host and the .NET worker sent through the connection string of the Application Insights
 # resource to its Log Analytics workspace: the invocations of the functions (AppRequests), first those of the
-# CreateGame timer function, which runs when the host starts and then every minute, the log records of the functions
-# and of the host (AppTraces), the GameCreated and GameWinnerDetermined custom events (AppEvents), the custom metric
-# that counts the completed games (AppMetrics), and the exceptions the functions logged, if any (AppExceptions). The
-# timer keeps the function app busy by itself, so the script calls nothing.
+# scheduled_start timer function, which starts a hello_sequence orchestration when the host starts and then every
+# minute, then those of every function, orchestrators and activities among them, the log records of the functions and
+# of the host (AppTraces), among them the ones of the activities and of the starter, and the exceptions the functions
+# logged, if any (AppExceptions). The timer keeps the function app busy by itself, so the script calls nothing.
 #
 # The records reach the workspace within seconds on the emulator. On Azure they take minutes, so every query is
 # retried, for up to fifteen minutes each by default there (RETRY_COUNT).
@@ -17,10 +17,10 @@ PREFIX="${PREFIX:-local}"
 SUFFIX="${SUFFIX:-test}"
 RESOURCE_GROUP_NAME="${PREFIX}-rg"
 FUNCTION_APP_NAME="${PREFIX}-functionapp-${SUFFIX}"
-TIMER_FUNCTION_NAME="CreateGame"
+TIMER_FUNCTION_NAME="scheduled_start"
 LOG_ANALYTICS_NAME="${PREFIX}-log-analytics-${SUFFIX}"
-# On Azure a custom metric took more than five minutes to reach the workspace (2026-11-26): the OpenTelemetry Distro
-# exports metrics once a minute. The default wait there is fifteen minutes per query.
+# On Azure the first records of a new Application Insights resource can take several minutes to reach the workspace. The
+# default wait there is fifteen minutes per query.
 if [[ $(az cloud show --query name --output tsv | tr -d '\r') == "LocalStack" ]]; then
 	RETRY_COUNT="${RETRY_COUNT:-30}"
 else
@@ -161,11 +161,13 @@ query_workspace \
 	"AppRequests | where Name == '$TIMER_FUNCTION_NAME' | project TimeGenerated, Name, Success, ResultCode, DurationMs | order by TimeGenerated desc | take 10" \
 	"[].{Time:TimeGenerated,Name:Name,Success:Success,Result:ResultCode,DurationMs:DurationMs}"
 
-# The invocations of every function, counted per function (AppRequests)
+# The invocations of every function, counted per function (AppRequests): the timer function, the hello_sequence
+# orchestrator that it starts and the say_hello activity that the orchestrator calls
 query_workspace \
 	"Invocations per function of the [$FUNCTION_APP_NAME] function app (AppRequests)" \
 	"AppRequests | summarize Invocations = count(), Failed = countif(Success == false) by Name | order by Name asc" \
-	"[].{Function:Name,Invocations:Invocations,Failed:Failed}"
+	"[].{Function:Name,Invocations:Invocations,Failed:Failed}" \
+	3
 
 # The log records of the functions and of the Functions host (AppTraces)
 query_workspace \
@@ -173,28 +175,16 @@ query_workspace \
 	"AppTraces | project TimeGenerated, Message, SeverityLevel | order by TimeGenerated desc | take 10" \
 	"[].{Time:TimeGenerated,Message:Message,Severity:SeverityLevel}"
 
-# The custom events of the games: GameCreated for each game the timer function creates, GameWinnerDetermined for each
-# winner a function determines, with the source of the request (AppEvents)
+# The traces that confirm the orchestrations that the timer function started and the greetings of the say_hello activity
+# (AppTraces)
 query_workspace \
-	"Custom events of the games, per event and source (AppEvents)" \
-	"AppEvents | where Name in ('GameCreated', 'GameWinnerDetermined') | summarize Events = count() by Name, Source = tostring(Properties['game.source']) | order by Name asc" \
-	"[].{Event:Name,Source:Source,Events:Events}" \
+	"Confirmation traces of the orchestrations and of the activities (AppTraces)" \
+	"AppTraces | where Message startswith 'The timer started orchestration' or Message startswith 'Greeting [' | project TimeGenerated, Message, SeverityLevel | order by TimeGenerated desc | take 10" \
+	"[].{Time:TimeGenerated,Message:Message,Severity:SeverityLevel}" \
 	2
 
-# The traces that confirm the games the timer function created (AppTraces)
-query_workspace \
-	"Confirmation traces of the games created (AppTraces)" \
-	"AppTraces | where Message contains 'scoreboard entries for game' | project TimeGenerated, Message, SeverityLevel | order by TimeGenerated desc | take 10" \
-	"[].{Time:TimeGenerated,Message:Message,Severity:SeverityLevel}"
-
-# The custom metric that counts the completed games by the source of the request, exported once a minute (AppMetrics)
-query_workspace \
-	"Custom metric of the completed games (AppMetrics)" \
-	"AppMetrics | where Name == 'games_completed' | summarize Total = sum(Sum) by Name, Source = tostring(Properties['source']) | order by Source asc" \
-	"[].{Metric:Name,Source:Source,Total:Total}"
-
-# The exceptions the functions logged with their stack trace (AppExceptions): a failed upload to the storage account,
-# for example, produces one
+# The exceptions the functions logged with their stack trace (AppExceptions): an activity that raises, for example,
+# produces one
 show_workspace_records \
 	"Latest exceptions of the [$FUNCTION_APP_NAME] function app (AppExceptions)" \
 	"AppExceptions | project TimeGenerated, ExceptionType, OuterMessage | order by TimeGenerated desc | take 10" \

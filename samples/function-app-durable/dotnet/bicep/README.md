@@ -1,6 +1,6 @@
 # Bicep Deployment
 
-This directory contains the `main.bicep` Bicep module and `deploy.sh` deployment script for creating an Azure Functions application with supporting Azure services. The deployment creates a complete gaming scoreboard system using Azure Storage Account, App Service Plan, and Azure Functions with Infrastructure as Code (IaC) using Azure Bicep. For more information, see [Azure Functions Sample with LocalStack for Azure](../README.md).
+This directory contains the `main.bicep` Bicep module and `deploy.sh` deployment script for creating an Azure Functions application with supporting Azure services. The deployment creates a Durable Functions app that runs orchestrations, with its task hub in the storage account, using Azure Functions, Azure Storage Account and Azure Monitor. For more information, see [Durable Functions Sample with LocalStack for Azure](../README.md).
 
 ## Prerequisites
 
@@ -35,20 +35,20 @@ Alternatively, download a pre-built binary from the [lstk releases page](https:/
 
 The [deploy.sh](deploy.sh) script creates the [Azure Resource Group](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/manage-resource-groups-cli) for all the Azure resources, while the [main.bicep](main.bicep) Bicep module creates the following Azure resources:
 
-1. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Provides blob containers, queues, and tables for the gaming system
+1. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Holds the task hub of the Durable Functions extension (queues, tables and containers) and the data of the Functions host
     - StorageV2 kind with Hot access tier
-    - Provides blob containers, queues, and tables for the sample application
+    - The task hub of the Durable Functions extension lives in the account
 2. [Azure App Service Plan](https://learn.microsoft.com/en-us/azure/app-service/overview-hosting-plans): Hosting plan for the Azure Functions application
     - Linux-based hosting plan for containerized workloads
     - Basic (B1) sku
-3. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the gaming logic on the App Service plan
+3. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the HTTP starter, the timer, the orchestrators and the activities on the App Service plan
     - Linux Function App with .NET isolated runtime
-    - Comprehensive application settings for gaming system configuration
+    - Application settings for the task hub, the timer schedule and the telemetry
 4. [Log Analytics Workspace](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-analytics-workspace-overview): Stores the telemetry of the Application Insights resource, and the logs and metrics that the diagnostic settings send to it.
 5. [Application Insights](https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview): A workspace-based resource that collects the invocations of the functions and the log records of the functions and of the Functions host, which the host sends to the connection string of the `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting.
 6. [Diagnostic Settings](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings): Send the resource logs (`FunctionAppLogs`) and the platform metrics of the function app, and the platform metrics of the App Service plan, to the Log Analytics workspace.
 
-The system implements a complete gaming scoreboard with multiple Azure Functions that handle HTTP requests, process blob uploads, manage queue messages, and maintain game statistics. For more information, see [Azure Functions Sample with LocalStack for Azure](../README.md).
+The sample implements the main patterns of Durable Functions: an HTTP starter, function chaining, fan-out/fan-in, a durable timer, an external event and the management API of the extension. For more information, see [Durable Functions Sample with LocalStack for Azure](../README.md).
 
 ## Provisioning Scripts
 
@@ -81,7 +81,7 @@ See [deploy.sh](deploy.sh) for the complete deployment automation script. The sc
 3. Navigate to the scripts directory
 
    ```bash
-   cd samples/function-app-storage-http/dotnet/bicep
+   cd samples/function-app-durable/dotnet/bicep
    ```
 
 4. Make the script executable:

@@ -1,6 +1,6 @@
 # Terraform Deployment
 
-This directory contains Terraform modules and `deploy.sh` deployment script for creating Azure services. For more information, see [Azure Functions Sample with LocalStack for Azure](../README.md).
+This directory contains Terraform modules and `deploy.sh` deployment script for creating Azure services. For more information, see [Durable Functions Sample with LocalStack for Azure](../README.md).
 
 ## Prerequisites
 
@@ -35,15 +35,15 @@ Alternatively, download a pre-built binary from the [lstk releases page](https:/
 
 The [main.tf](main.tf) Terraform module creates the following Azure resources:
 
-1. [Azure Resource Group](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/manage-resource-groups-cli): Logical container for all gaming system resources
-2. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Provides blob containers, queues, and tables for the gaming system
+1. [Azure Resource Group](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/manage-resource-groups-cli): Logical container for all the resources of the sample
+2. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Holds the task hub of the Durable Functions extension (queues, tables and containers) and the data of the Functions host
 3. [Azure App Service Plan](https://learn.microsoft.com/en-us/azure/app-service/overview-hosting-plans): Hosting plan for the Azure Functions application
-4. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the gaming logic on the App Service plan
+4. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the HTTP starter, the timer, the orchestrators and the activities on the App Service plan
 5. [Log Analytics Workspace](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-analytics-workspace-overview): Stores the telemetry of the Application Insights resource, and the logs and metrics that the diagnostic settings send to it.
 6. [Application Insights](https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview): A workspace-based resource that collects the invocations of the functions and the log records of the functions and of the Functions host, which the host sends to the connection string of the `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting.
 7. [Diagnostic Settings](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings): Send the resource logs (`FunctionAppLogs`) and the platform metrics of the function app, and the platform metrics of the App Service plan, to the Log Analytics workspace.
 
-The system implements a complete gaming scoreboard with multiple Azure Functions that handle HTTP requests, process blob uploads, manage queue messages, and maintain game statistics.
+The sample implements the main patterns of Durable Functions: an HTTP starter, function chaining, fan-out/fan-in, a durable timer, an external event and the management API of the extension.
 
 ## Provisioning Scripts
 
@@ -92,7 +92,7 @@ lstk az start-interception
 Navigate to the `terraform` folder:
 
 ```bash
-cd samples/function-app-storage-http/python/terraform
+cd samples/function-app-durable/python/terraform
 ```
 
 Make the script executable:

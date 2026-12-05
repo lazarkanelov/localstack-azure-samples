@@ -1,13 +1,13 @@
 variable "resource_group_name" {
   description = "(Optional) Specifies the name of the resource group."
   type        = string
-  default     = "funchttp-rg"
+  default     = "funcdurable-rg"
 }
 
 variable "prefix" {
   description = "(Optional) Specifies the prefix for the name of the Azure resources."
   type        = string
-  default     = "funchttp"
+  default     = "funcdurable"
 
   validation {
     condition     = var.prefix == null || length(var.prefix) >= 2
@@ -207,96 +207,19 @@ variable "public_network_access_enabled" {
   default     = true
 }
 
-variable "input_container_name" {
-  description = "(Optional) Specifies the name of the input container."
+variable "task_hub_name" {
+  description = "(Optional) Specifies the name of the Durable Functions task hub, which the extension keeps in the storage account of the function app: it names its queues, tables and containers."
   type        = string
-  default     = "input"
+  default     = "DurableSampleHub"
 
   validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.input_container_name))
-    error_message = "Container name must be lowercase alphanumeric characters or hyphens, between 3-63 characters."
-  }
-}
-
-variable "output_container_name" {
-  description = "(Optional) Specifies the name of the output container."
-  type        = string
-  default     = "output"
-
-  validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.output_container_name))
-    error_message = "Container name must be lowercase alphanumeric characters or hyphens, between 3-63 characters."
-  }
-}
-
-variable "input_queue_name" {
-  description = "(Optional) Specifies the name of the input queue."
-  type        = string
-  default     = "input"
-
-  validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.input_queue_name)) && length(var.input_queue_name) >= 3 && length(var.input_queue_name) <= 63
-    error_message = "Queue name must be lowercase alphanumeric characters or hyphens, between 3-63 characters."
-  }
-}
-
-variable "output_queue_name" {
-  description = "(Optional) Specifies the name of the output queue."
-  type        = string
-  default     = "output"
-
-  validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.output_queue_name)) && length(var.output_queue_name) >= 3 && length(var.output_queue_name) <= 63
-    error_message = "Queue name must be lowercase alphanumeric characters or hyphens, between 3-63 characters."
-  }
-}
-
-variable "trigger_queue_name" {
-  description = "(Optional) Specifies the name of the trigger queue."
-  type        = string
-  default     = "trigger"
-
-  validation {
-    condition     = can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", var.trigger_queue_name)) && length(var.trigger_queue_name) >= 3 && length(var.trigger_queue_name) <= 63
-    error_message = "Queue name must be lowercase alphanumeric characters or hyphens, between 3-63 characters."
-  }
-}
-
-variable "input_table_name" {
-  description = "(Optional) Specifies the name of the input table."
-  type        = string
-  default     = "scoreboards"
-
-  validation {
-    condition     = can(regex("^[A-Za-z][A-Za-z0-9]*$", var.input_table_name)) && length(var.input_table_name) >= 3 && length(var.input_table_name) <= 63
-    error_message = "Table name must start with a letter, contain only alphanumeric characters, and be between 3-63 characters."
-  }
-}
-
-variable "output_table_name" {
-  description = "(Optional) Specifies the name of the output table."
-  type        = string
-  default     = "winners"
-
-  validation {
-    condition     = can(regex("^[A-Za-z][A-Za-z0-9]*$", var.output_table_name)) && length(var.output_table_name) >= 3 && length(var.output_table_name) <= 63
-    error_message = "Table name must start with a letter, contain only alphanumeric characters, and be between 3-63 characters."
-  }
-}
-
-variable "player_names" {
-  description = "(Optional) Specifies the comma-separated list of player names."
-  type        = string
-  default     = "Alice,Anastasia,Paolo,Leo,Mia"
-
-  validation {
-    condition     = can(regex("^[a-zA-Z]+(,[a-zA-Z]+)*$", var.player_names))
-    error_message = "Player names must be comma-separated alphabetic strings with no spaces."
+    condition     = can(regex("^[A-Za-z][A-Za-z0-9]{2,44}$", var.task_hub_name))
+    error_message = "The task hub name must start with a letter and have 3 to 45 letters and digits."
   }
 }
 
 variable "timer_schedule" {
-  description = "(Optional) Specifies the timer schedule for the timer triggered function."
+  description = "(Optional) Specifies the timer schedule for the timer triggered function that starts an orchestration."
   type        = string
   default     = "0 */1 * * * *"
 

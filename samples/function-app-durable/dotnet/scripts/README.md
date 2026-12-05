@@ -1,6 +1,6 @@
 # Azure CLI Deployment
 
-This folder contains Bash scripts for deploying an Azure Functions application with supporting Azure services using the `lstk` CLI. The deployment creates a complete gaming scoreboard system using Azure Functions and Azure Storage Account with direct Azure CLI commands through the LocalStack Azure emulator. For more information, see [Azure Functions Sample with LocalStack for Azure](../README.md).
+This folder contains Bash scripts for deploying an Azure Functions application with supporting Azure services using the `lstk` CLI. The deployment creates a Durable Functions app that runs orchestrations, with its task hub in the storage account, using Azure Functions, Azure Storage Account and Azure Monitor. For more information, see [Durable Functions Sample with LocalStack for Azure](../README.md).
 
 ## Prerequisites
 
@@ -34,15 +34,15 @@ Alternatively, download a pre-built binary from the [lstk releases page](https:/
 
 This [deploy.sh](deploy.sh) script creates the following Azure resources using Azure CLI commands:
 
-1. [Azure Resource Group](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/manage-resource-groups-cli): Logical container for all gaming system resources.
-2. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Provides blob containers, queues, and tables for the gaming system.
+1. [Azure Resource Group](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/manage-resource-groups-cli): Logical container for all the resources of the sample.
+2. [Azure Storage Account](https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview): Holds the task hub of the Durable Functions extension (queues, tables and containers) and the data of the Functions host.
 3. [Azure App Service Plan](https://learn.microsoft.com/en-us/azure/app-service/overview-hosting-plans): A Linux plan of the Basic (B1) tier that hosts the function app. The script doesn't use the Linux Consumption plan, because .NET 9 is the last .NET version that it supports ([Supported languages in Azure Functions](https://learn.microsoft.com/en-us/azure/azure-functions/supported-languages)).
-4. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the gaming logic on the .NET 10 isolated worker runtime.
+4. [Azure Linux Function App](https://learn.microsoft.com/en-us/azure/azure-functions/functions-overview): Hosts the HTTP starter, the timer, the orchestrators and the activities on the .NET 10 isolated worker runtime.
 5. [Log Analytics Workspace](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/log-analytics-workspace-overview): Stores the telemetry of the Application Insights resource, and the logs and metrics that the diagnostic settings send to it.
 6. [Application Insights](https://learn.microsoft.com/en-us/azure/azure-monitor/app/app-insights-overview): A workspace-based resource that collects the invocations of the functions and the log records of the functions and of the Functions host, which the host sends to the connection string of the `APPLICATIONINSIGHTS_CONNECTION_STRING` app setting.
 7. [Diagnostic Settings](https://learn.microsoft.com/en-us/azure/azure-monitor/data-collection/diagnostic-settings): Send the resource logs (`FunctionAppLogs`) and the platform metrics of the function app, and the platform metrics of the App Service plan, to the Log Analytics workspace.
 
-The system implements a complete gaming scoreboard with multiple Azure Functions that handle HTTP requests, process blob uploads, manage queue messages, and maintain game statistics. For more information, see [Azure Functions Sample with LocalStack for Azure](../README.md).
+The sample implements the main patterns of Durable Functions: an HTTP starter, function chaining, fan-out/fan-in, a durable timer, an external event and the management API of the extension. For more information, see [Durable Functions Sample with LocalStack for Azure](../README.md).
 
 ## Provisioning Scripts 
 
@@ -54,7 +54,7 @@ See [deploy.sh](deploy.sh) for the complete deployment script. The script perfor
 - Creates a Linux App Service plan of the Basic (B1) tier
 - Creates the Function App on the plan, connected to the Application Insights resource
 - Constructs storage connection string
-- Configures Function App settings (storage, queue, table, timer configurations)
+- Configures Function App settings (task hub name and timer schedule)
 - Creates the diagnostic settings that send the logs and metrics of the Function App and the metrics of the App Service plan to the Log Analytics workspace
 - Builds and publishes the .NET application in Release configuration
 - Creates deployment zip package from published output
@@ -78,7 +78,7 @@ See [deploy.sh](deploy.sh) for the complete deployment script. The script perfor
 3. Navigate to the scripts directory
 
    ```bash
-   cd samples/function-app-storage-http/dotnet/scripts
+   cd samples/function-app-durable/dotnet/scripts
    ```
 
 4. Make the script executable:
@@ -110,20 +110,12 @@ RUNTIME_VERSION="10"        # Runtime version
 
 ### Application Settings
 
-The script configures the following application settings for the gaming system:
+The script configures the following application settings for the Durable Functions sample:
 
 | Setting | Purpose | Default Value |
 |---------|---------|---------------|
-| `AzureWebJobsStorage` | Functions runtime storage | Auto-generated connection string |
-| `STORAGE_ACCOUNT_CONNECTION_STRING` | Application storage access | Auto-generated connection string |
-| `INPUT_STORAGE_CONTAINER_NAME` | Blob input container | `input` |
-| `OUTPUT_STORAGE_CONTAINER_NAME` | Blob output container | `output` |
-| `INPUT_QUEUE_NAME` | Message input queue | `input` |
-| `OUTPUT_QUEUE_NAME` | Message output queue | `output` |
-| `TRIGGER_QUEUE_NAME` | Queue trigger name | `trigger` |
-| `INPUT_TABLE_NAME` | Scoreboards table | `scoreboards` |
-| `OUTPUT_TABLE_NAME` | Winners table | `winners` |
-| `PLAYER_NAMES` | Game player list | Comma-separated names |
+| `AzureWebJobsStorage` | Functions runtime storage, and the storage of the Durable Functions task hub | Auto-generated connection string |
+| `TASK_HUB_NAME` | Name of the Durable Functions task hub, which `host.json` reads | `DurableSampleHub` |
 | `TIMER_SCHEDULE` | Scheduled function trigger | `0 */1 * * * *` (every minute) |
 | `FUNCTIONS_WORKER_RUNTIME` | Runtime specification | `dotnet-isolated` |
 

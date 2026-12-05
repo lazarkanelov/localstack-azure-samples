@@ -157,8 +157,8 @@ if [[ $? != 0 ]]; then
 	echo "No App Service plan [$APP_SERVICE_PLAN_NAME] exists in the [$RESOURCE_GROUP_NAME] resource group."
 	echo "Creating App Service plan [$APP_SERVICE_PLAN_NAME]..."
 
-	# Create a Linux App Service plan of the Basic tier for the function app, as the .NET version of the sample does: on a
-	# dedicated plan, Always On keeps the timer trigger and the Durable Functions task hub polling running
+	# Create a Linux App Service plan of the Basic tier for the function app: on a dedicated plan, Always On keeps the
+	# timer trigger and the Durable Functions task hub polling running
 	az appservice plan create \
 		--resource-group "$RESOURCE_GROUP_NAME" \
 		--name "$APP_SERVICE_PLAN_NAME" \

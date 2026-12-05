@@ -11,14 +11,8 @@ STORAGE_ACCOUNT_NAME="${PREFIX}storage${SUFFIX}"
 RESOURCE_GROUP_NAME="${PREFIX}-rg"
 RUNTIME="DOTNET-ISOLATED"
 RUNTIME_VERSION="10"
-PLAYER_NAMES="Alice,Anastasia,Paolo,Leo,Mia"
-INPUT_STORAGE_CONTAINER_NAME="input" 
-OUTPUT_STORAGE_CONTAINER_NAME="output" 
-INPUT_QUEUE_NAME="input" 
-OUTPUT_QUEUE_NAME="output" 
-TRIGGER_QUEUE_NAME="trigger" 
-INPUT_TABLE_NAME="scoreboards" 
-OUTPUT_TABLE_NAME="winners"
+TASK_HUB_NAME="DurableSampleHub"
+TIMER_SCHEDULE="0 */1 * * * *"
 LOG_ANALYTICS_NAME="${PREFIX}-log-analytics-${SUFFIX}"
 APPLICATION_INSIGHTS_NAME="${PREFIX}-insights-${SUFFIX}"
 DIAGNOSTIC_SETTINGS_NAME="default"
@@ -163,8 +157,8 @@ if [[ $? != 0 ]]; then
 	echo "No App Service plan [$APP_SERVICE_PLAN_NAME] exists in the [$RESOURCE_GROUP_NAME] resource group."
 	echo "Creating App Service plan [$APP_SERVICE_PLAN_NAME]..."
 
-	# Create a Linux App Service plan for the function app: .NET 9 is the last .NET version that the Linux Consumption
-	# plan supports (https://learn.microsoft.com/azure/azure-functions/supported-languages)
+	# Create a Linux App Service plan of the Basic tier for the function app: on a dedicated plan, Always On keeps the
+	# timer trigger and the Durable Functions task hub polling running
 	az appservice plan create \
 		--resource-group "$RESOURCE_GROUP_NAME" \
 		--name "$APP_SERVICE_PLAN_NAME" \
@@ -186,8 +180,8 @@ fi
 if az functionapp show --name "$FUNCTION_APP_NAME" --resource-group "$RESOURCE_GROUP_NAME" --only-show-errors &>/dev/null; then
 	echo "Function app [$FUNCTION_APP_NAME] already exists."
 else
-	# Create the function app on the App Service plan, which also turns on Always On, so that the timer, queue and blob
-	# triggers keep running. The --app-insights parameter connects the function app to the Application Insights component
+	# Create the function app on the App Service plan, which also turns on Always On, so that the timer trigger and the
+	# Durable Functions task hub polling keep running. The --app-insights parameter connects the function app to the Application Insights component
 	# through its APPLICATIONINSIGHTS_CONNECTION_STRING app setting.
 	echo "Creating function app [$FUNCTION_APP_NAME]..."
 	az functionapp create \
@@ -218,16 +212,8 @@ az functionapp config appsettings set \
 	--resource-group $RESOURCE_GROUP_NAME \
 	--settings \
 	AzureWebJobsStorage="$STORAGE_CONNECTION_STRING" \
-	STORAGE_ACCOUNT_CONNECTION_STRING="$STORAGE_CONNECTION_STRING" \
-	INPUT_STORAGE_CONTAINER_NAME="$INPUT_STORAGE_CONTAINER_NAME" \
-	OUTPUT_STORAGE_CONTAINER_NAME="$OUTPUT_STORAGE_CONTAINER_NAME" \
-	INPUT_QUEUE_NAME="$INPUT_QUEUE_NAME" \
-	OUTPUT_QUEUE_NAME="$OUTPUT_QUEUE_NAME" \
-	TRIGGER_QUEUE_NAME="$TRIGGER_QUEUE_NAME" \
-	INPUT_TABLE_NAME="$INPUT_TABLE_NAME" \
-	OUTPUT_TABLE_NAME="$OUTPUT_TABLE_NAME" \
-	PLAYER_NAMES="$PLAYER_NAMES" \
-	TIMER_SCHEDULE="0 */1 * * * *" \
+	TASK_HUB_NAME="$TASK_HUB_NAME" \
+	TIMER_SCHEDULE="$TIMER_SCHEDULE" \
 	FUNCTIONS_WORKER_RUNTIME="dotnet-isolated" \
 	SCM_DO_BUILD_DURING_DEPLOYMENT="false" 1>/dev/null
 
@@ -434,10 +420,10 @@ else
 	echo "[$DIAGNOSTIC_SETTINGS_NAME] diagnostic settings for the [$STORAGE_ACCOUNT_NAME] storage account already exist"
 fi
 
-# The functions use the blobs, the queues and the tables of the storage account, where the Functions host also keeps
-# its own data (AzureWebJobsStorage): each of the three services gets diagnostic settings that send the logs of its
-# requests (StorageBlobLogs, StorageQueueLogs, StorageTableLogs) and its capacity and transaction metrics to the Log
-# Analytics workspace
+# The task hub of the Durable Functions extension lives in the storage account (AzureWebJobsStorage): its control and
+# work-item queues, its instances and history tables and its lease containers, next to the data of the Functions host.
+# Each of the three services gets diagnostic settings that send the logs of its requests (StorageBlobLogs,
+# StorageQueueLogs, StorageTableLogs) and its capacity and transaction metrics to the Log Analytics workspace
 for SERVICE in blob queue table; do
 	SERVICE_RESOURCE_ID="$STORAGE_ACCOUNT_RESOURCE_ID/${SERVICE}Services/default"
 	echo "Checking if [$DIAGNOSTIC_SETTINGS_NAME] diagnostic settings for the $SERVICE service of the [$STORAGE_ACCOUNT_NAME] storage account already exist..."

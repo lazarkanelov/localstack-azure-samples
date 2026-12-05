@@ -168,6 +168,22 @@ start_orchestration() {
 	exit 1
 }
 
+# Run the activity chain through an address of the container of the function app. The address is skipped, with a note,
+# when this machine cannot connect to it at all, as when the Docker daemon runs on another machine than the script: the
+# whole demo has already run through the function host name, which the emulator resolves.
+# $1: the base URL of the function app
+run_chain_if_reachable() {
+	local base_url=$1
+
+	if [ "$(curl --max-time 10 -s -o /dev/null -w "%{http_code}" "$base_url/")" == "000" ]; then
+		echo "Note: [$base_url] cannot be reached from this machine (no connection), so the address is skipped."
+		return 0
+	fi
+	start_orchestration "$base_url" hello_sequence
+	wait_for_status "$STATUS_URI" Completed
+	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
+}
+
 # Poll the status link of an instance until it reaches a runtime status (and, when given, a custom status); sets
 # HTTP_BODY to the status document. The status link answers 202 while the instance is running and 200 once it is done.
 # $1: the status link
@@ -407,14 +423,10 @@ call_http_trigger_functions() {
 	run_demo "http://$function_host_name"
 
 	echo -e "\nStarting an orchestration via container IP address [$container_ip]..."
-	start_orchestration "http://$container_ip:$container_port" hello_sequence
-	wait_for_status "$STATUS_URI" Completed
-	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
+	run_chain_if_reachable "http://$container_ip:$container_port"
 
 	echo -e "\nStarting an orchestration via host port [$host_port]..."
-	start_orchestration "http://localhost:$host_port" hello_sequence
-	wait_for_status "$STATUS_URI" Completed
-	check_output '["Hello Tokyo!","Hello Seattle!","Hello London!"]'
+	run_chain_if_reachable "http://localhost:$host_port"
 }
 
 call_http_trigger_functions "${1:-${FUNCTION_APP_NAME:-}}"

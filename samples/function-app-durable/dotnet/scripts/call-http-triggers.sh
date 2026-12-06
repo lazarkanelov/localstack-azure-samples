@@ -149,6 +149,8 @@ start_orchestration() {
 	for attempt in $(seq 1 "$RETRY_COUNT"); do
 		request POST "$base_url/api/start/$orchestrator" "$input"
 		if [[ $HTTP_STATUS == 202 ]]; then
+			# The names of the links start with a capital letter in the response of the .NET isolated worker
+			HTTP_BODY=$(jq 'with_entries(.key |= (.[0:1] | ascii_downcase) + .[1:])' <<<"$HTTP_BODY")
 			INSTANCE_ID=$(jq -r '.id' <<<"$HTTP_BODY")
 			STATUS_URI=$(jq -r '.statusQueryGetUri' <<<"$HTTP_BODY")
 			SEND_EVENT_URI=$(jq -r '.sendEventPostUri' <<<"$HTTP_BODY")

@@ -1,0 +1,10 @@
+# Azure Functions Worker
+azure-functions>=1.23.0
+
+# Durable Functions: the orchestrator, activity and client bindings of the Python programming model. The extension that
+# runs them in the Functions host comes from the extension bundle of host.json.
+azure-functions-durable>=1.2.10
+
+# OpenTelemetry for Application Insights: with PYTHON_APPLICATIONINSIGHTS_ENABLE_TELEMETRY set to true, the Python worker
+# uses it to send the telemetry of the functions
+azure-monitor-opentelemetry>=1.8.0

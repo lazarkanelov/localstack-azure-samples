@@ -2,8 +2,8 @@
 
 # Variables
 PREFIX="${PREFIX:-local}"
-SUFFIX='test'
-LOCATION='westeurope'
+SUFFIX="${SUFFIX:-test}"
+LOCATION="${LOCATION:-westeurope}"
 RESOURCE_GROUP_NAME="${PREFIX}-rg"
 SERVICEBUS_NAMESPACE_NAME="${PREFIX}-sb-ns-${SUFFIX}"
 SERVICEBUS_QUEUE_NAME="myqueue" # Queue name is hardcoded in the application properties

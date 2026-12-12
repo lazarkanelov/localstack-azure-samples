@@ -73,6 +73,14 @@ Deploy the application to LocalStack for Azure using one of these methods:
 - [Bicep Deployment](./bicep/deploy.sh)
 - [Terraform Deployment](./terraform/deploy.sh)
 
+The Azure CLI deployment script reads three optional environment variables, each falling back to the value shown when unset:
+
+- `PREFIX` (default `local`): prefix for the resource group name (`<PREFIX>-rg`) and the namespace name.
+- `LOCATION` (default `westeurope`): Azure region the resource group and Service Bus namespace are created in.
+- `SUFFIX` (default `test`): suffix appended to the Service Bus namespace name (`<PREFIX>-sb-ns-<SUFFIX>`).
+
+For example, `PREFIX=demo LOCATION=eastus ./scripts/deploy.sh` deploys to `demo-rg` in `eastus`.
+
 All deployment methods have been fully tested against Azure and the LocalStack for Azure local emulator.
 
 > [!NOTE]
